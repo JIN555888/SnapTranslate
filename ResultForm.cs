@@ -47,6 +47,7 @@ internal sealed class ResultForm : Form
     private readonly Label _opacityLabel;
     private readonly SlimSlider _opacity;
     private readonly Button _retranslate;
+    private readonly Button _speak;   // 번역문 읽어 주기
     private readonly Button _copy;
 
     private float[] _rowHeights = [32, 40, 44];   // 제목 줄·언어 줄·아래 줄의 원래 높이(배율 적용 뒤 값으로 바뀐다)
@@ -151,19 +152,22 @@ internal sealed class ResultForm : Form
         _opacity.Value = Math.Clamp(config.Opacity, 30, 100);
 
         _retranslate = new Button { Text = "다시 번역", Enabled = preview };
+        _speak = new Button { Text = "읽기" };
         _copy = new Button { Text = "복사", Enabled = preview };
         Theme.StyleButton(_retranslate, false);
+        Theme.StyleButton(_speak, false);
         Theme.StyleButton(_copy, true);
 
-        _bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = Padding.Empty, Padding = new Padding(6, 0, 2, 0) };
+        _bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Margin = Padding.Empty, Padding = new Padding(6, 0, 2, 0) };
         _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 4; i++) _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int i = 0; i < 5; i++) _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _bottom.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _bottom.Controls.Add(_status, 0, 0);
         _bottom.Controls.Add(_opacityLabel, 1, 0);
         _bottom.Controls.Add(_opacity, 2, 0);
-        _bottom.Controls.Add(_retranslate, 3, 0);
-        _bottom.Controls.Add(_copy, 4, 0);
+        _bottom.Controls.Add(_speak, 3, 0);
+        _bottom.Controls.Add(_retranslate, 4, 0);
+        _bottom.Controls.Add(_copy, 5, 0);
 
         // ---- 전체 배치 ----
         _root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
@@ -209,6 +213,7 @@ internal sealed class ResultForm : Form
         _split.SplitterMoved += (_, _) => PlaceEngineLabel();
         _split.SizeChanged += (_, _) => PlaceEngineLabel();
         VisibleChanged += (_, _) => PlaceEngineLabel();
+        VisibleChanged += (_, _) => { if (!Visible && !_preview) Speech.Stop(); };   // 닫거나 숨기면 읽던 것을 멈춘다
 
         if (preview)
         {
@@ -397,6 +402,7 @@ internal sealed class ResultForm : Form
         _opacity.ValueChanged += (_, _) => Opacity = _opacity.Value / 100.0;
         _opacity.Committed += (_, _) => SaveOpacity();
         _retranslate.Click += async (_, _) => await TranslateAsync(false);
+        _speak.Click += async (_, _) => await SpeakAsync();
         _copy.Click += (_, _) => CopyTranslation();
 
         ContextMenuStrip = BuildMenu(openSettings);
@@ -619,6 +625,10 @@ internal sealed class ResultForm : Form
         _retranslate.ForeColor = Theme.ContrastText(field);
         _retranslate.FlatAppearance.MouseOverBackColor = ControlPaint.Light(field, 0.3f);
         _retranslate.FlatAppearance.MouseDownBackColor = field;
+        _speak.BackColor = field;
+        _speak.ForeColor = Theme.ContrastText(field);
+        _speak.FlatAppearance.MouseOverBackColor = ControlPaint.Light(field, 0.3f);
+        _speak.FlatAppearance.MouseDownBackColor = field;
         _copy.BackColor = accent;
         _copy.ForeColor = Theme.ContrastText(accent);
         _copy.FlatAppearance.MouseOverBackColor = ControlPaint.Light(accent, 0.3f);
@@ -840,6 +850,24 @@ internal sealed class ResultForm : Form
         if (!Visible) Show();   // 닫아서 숨겨 둔 창이면 다시 보인다
         if (!_keepFocus) Activate();
         Start();
+    }
+
+    /// <summary>번역문을 번역 언어의 Windows 음성으로 읽는다</summary>
+    private async Task SpeakAsync()
+    {
+        string text = _translated.Text.Trim();
+        if (text.Length == 0 || _preview) return;
+        string language = Theme.SelectedCode(_target);
+        try
+        {
+            if (!await Speech.SpeakAsync(text, language))
+                _status.Text = $"{Theme.LangName(language)} 읽기 음성이 없습니다 (Windows 설정 → 시간 및 언어 → 음성)";
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Error("읽어 주기", ex);
+            _status.Text = "읽기 실패: " + ex.Message;
+        }
     }
 
     /// <summary>

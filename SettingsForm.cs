@@ -239,7 +239,7 @@ internal sealed class SettingsForm : Form
         AddHint(grid, "지난번 고른 영역을 바로 다시 번역 (게임 자막 등)");
         AddRow(grid, "복사한 글 번역", _clipboardHotkey);
         AddHint(grid, "Ctrl+C 로 복사해 둔 글을 번역");
-        AddHint(grid, "단축키 칸에서 Delete 를 누르면 비웁니다");
+        AddHint(grid, "빈 칸은 사용 안 함. 칸에서 Delete 를 누르면 비웁니다");
         AddSeparator(grid);
         AddRow(grid, "원문 언어", _source);
         AddHint(grid, "번역할 화면의 언어. 보통 \"자동 감지\"로 두세요");

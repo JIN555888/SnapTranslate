@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
+using Windows.Media.SpeechSynthesis;
 
 namespace SnapTranslate;
 
@@ -246,5 +247,70 @@ internal static class OcrService
         stream.Position = 0;
         var decoder = await BitmapDecoder.CreateAsync(stream.AsRandomAccessStream());
         return await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+    }
+}
+
+/// <summary>
+/// 번역문 읽어 주기. Windows 에 들어 있는 음성(설정 → 시간 및 언어 → 음성)으로 소리를 만들어 재생한다.
+/// 한 번에 하나만 읽는다. 새로 읽으면 앞의 것은 멈춘다.
+/// </summary>
+internal static class Speech
+{
+    private static System.Media.SoundPlayer? _player;
+    private static MemoryStream? _audio;
+    private static int _generation;   // 소리를 만드는 사이에 다시 누르면 앞의 것은 버린다
+
+    /// <summary>언어 코드("ko", "zh-CN" 등)에 맞는 음성. 지역까지 같은 것을 먼저, 없으면 언어만 같은 것</summary>
+    private static VoiceInformation? FindVoice(string language)
+    {
+        string primary = language.Split('-')[0];
+        var voices = SpeechSynthesizer.AllVoices;
+        return voices.FirstOrDefault(v => v.Language.Equals(language, StringComparison.OrdinalIgnoreCase))
+            ?? voices.FirstOrDefault(v => v.Language.Split('-')[0].Equals(primary, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>글을 읽기 시작한다. 그 언어의 음성이 없으면 false</summary>
+    public static async Task<bool> SpeakAsync(string text, string language)
+    {
+        Stop();
+        int generation = ++_generation;
+        VoiceInformation? voice = FindVoice(language);
+        if (voice == null) return false;
+
+        using var synthesizer = new SpeechSynthesizer { Voice = voice };
+        using SpeechSynthesisStream stream = await synthesizer.SynthesizeTextToStreamAsync(text);
+        var audio = new MemoryStream();
+        await stream.AsStreamForRead().CopyToAsync(audio);
+        if (generation != _generation)
+        {
+            audio.Dispose();
+            return true;
+        }
+        audio.Position = 0;
+        _audio = audio;
+        _player = new System.Media.SoundPlayer(audio);
+        _player.Play();   // 기다리지 않고 재생한다
+        return true;
+    }
+
+    /// <summary>점검용(--selftest): 소리를 만들기만 하고 재생하지 않는다. 만든 소리의 바이트 수(음성이 없으면 -1)</summary>
+    internal static async Task<long> SynthesizeLengthAsync(string text, string language)
+    {
+        VoiceInformation? voice = FindVoice(language);
+        if (voice == null) return -1;
+        using var synthesizer = new SpeechSynthesizer { Voice = voice };
+        using SpeechSynthesisStream stream = await synthesizer.SynthesizeTextToStreamAsync(text);
+        return (long)stream.Size;
+    }
+
+    /// <summary>읽던 것을 멈춘다</summary>
+    public static void Stop()
+    {
+        _generation++;
+        _player?.Stop();
+        _player?.Dispose();
+        _player = null;
+        _audio?.Dispose();
+        _audio = null;
     }
 }

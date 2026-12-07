@@ -57,7 +57,7 @@ internal static class Program
         }
 
         UpdateService.CleanupOldFiles();
-        Application.Run(new TrayContext());
+        Application.Run(new TrayContext(afterUpdate: args.Length >= 1 && args[0] == "--after-update"));
         return 0;
     }
 }
@@ -443,7 +443,9 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripItem _repeatItem;
     private readonly ToolStripItem _clipboardItem;
 
-    public TrayContext()
+    private string? _releaseNotesUrl;   // 업데이트 직후 알림을 누르면 열 바뀐 점 페이지
+
+    public TrayContext(bool afterUpdate = false)
     {
         _config = AppConfig.Load(out string? configError);
         _config.Normalize();
@@ -489,7 +491,21 @@ internal sealed class TrayContext : ApplicationContext
             _pendingUpdate = null;
             await UpdateService.RunInteractiveAsync(null, update, _ => { });
         };
-        if (_config.CheckUpdateOnStart && AppInfo.Repo.Length > 0) CheckUpdateOnStart();
+        if (afterUpdate && AppInfo.RepoUrl.Length > 0)
+        {
+            // 업데이트로 다시 시작했으면 무엇이 바뀌었는지 볼 수 있게 알려 준다
+            _releaseNotesUrl = $"{AppInfo.RepoUrl}/releases/tag/v{AppInfo.VersionText}";
+            _tray.ShowBalloonTip(8000, "SnapTranslate", $"{AppInfo.VersionText} 버전으로 업데이트했습니다. 이 알림을 누르면 바뀐 점을 봅니다.", ToolTipIcon.Info);
+            _tray.BalloonTipClicked += (_, _) =>
+            {
+                if (_releaseNotesUrl is not { } url) return;
+                _releaseNotesUrl = null;
+                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+                catch (Exception ex) { DebugLog.Error("바뀐 점 열기", ex); }
+            };
+            _tray.BalloonTipClosed += (_, _) => _releaseNotesUrl = null;
+        }
+        else if (_config.CheckUpdateOnStart && AppInfo.Repo.Length > 0) CheckUpdateOnStart();
     }
 
     /// <summary>보조 단축키를 건다. 실패한 것이 있으면 알림으로 알려 준다</summary>
@@ -1145,8 +1161,15 @@ internal static class SelfTest
                           $"키 노출 없음={!written.Contains("GeminiApiKey")}, 지운 뒤 파일 없음={!DebugLog.Exists}";
             }
 
+            // 읽어 주기: 한국어·영어·일본어 음성으로 소리를 만들 수 있는지(재생은 하지 않는다)
+            string speechLine = "읽기 음성: " + string.Join(", ", new[] { "ko", "en", "ja" }.Select(lang =>
+            {
+                long bytes = Task.Run(() => Speech.SynthesizeLengthAsync("테스트 test", lang)).GetAwaiter().GetResult();
+                return bytes < 0 ? $"{lang}=음성 없음" : $"{lang}={bytes}바이트";
+            }));
+
             File.WriteAllText(outputPath,
-                glossaryLine + "\r\n" + logLine + "\r\n" +
+                glossaryLine + "\r\n" + logLine + "\r\n" + speechLine + "\r\n" +
                 $"버전: {AppInfo.VersionText}\r\n업데이트 확인: {update.Message} (최신 {update.LatestVersion})\r\n" +
                 $"읽을 수 있는 언어: {string.Join(", ", OcrService.InstalledLanguageNames())}\r\n" +
                 $"한글 그림 → 엔진 {koreanOcr.Language}: {koreanOcr.Text}\r\n" +

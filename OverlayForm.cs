@@ -135,7 +135,7 @@ internal sealed class OverlayForm : Form
         }
     }
 
-    private float Scale => DeviceDpi / 96f;
+    private float DpiScale => DeviceDpi / 96f;
 
     /// <summary>점검용(--shot): 창을 띄우지 않고 선택 화면을 그림으로 그린다. 돌려주는 그림은 마우스가 있는 모니터 부분</summary>
     internal Bitmap RenderForTest(Rectangle selection, bool dragging)
@@ -156,7 +156,7 @@ internal sealed class OverlayForm : Form
         if (_font == null || _fontDpi != DeviceDpi)
         {
             _font?.Dispose();
-            _font = new Font(Theme.FontName, 14 * Scale, GraphicsUnit.Pixel);
+            _font = new Font(Theme.FontName, 14 * DpiScale, GraphicsUnit.Pixel);
             _fontDpi = DeviceDpi;
         }
         return _font;
@@ -168,21 +168,21 @@ internal sealed class OverlayForm : Form
     private Size PillSize(Graphics g, string text)
     {
         Size text_ = TextRenderer.MeasureText(g, text, LabelFont(), Size.Empty, TextFormatFlags.NoPadding);
-        return new Size(text_.Width + (int)(24 * Scale), text_.Height + (int)(12 * Scale));
+        return new Size(text_.Width + (int)(24 * DpiScale), text_.Height + (int)(12 * DpiScale));
     }
 
     /// <summary>안내 문구 자리: 마우스가 있던 모니터의 위쪽 가운데</summary>
     private Rectangle HintRect(Graphics g)
     {
         Size size = PillSize(g, HintText);
-        return new Rectangle(_monitor.Left + (_monitor.Width - size.Width) / 2, _monitor.Top + (int)(24 * Scale), size.Width, size.Height);
+        return new Rectangle(_monitor.Left + (_monitor.Width - size.Width) / 2, _monitor.Top + (int)(24 * DpiScale), size.Width, size.Height);
     }
 
     /// <summary>크기 표시 자리: 고른 영역 오른쪽 아래 바깥. 화면 밖으로 나가면 안쪽으로 들인다</summary>
     private Rectangle SizeRect(Graphics g, string text)
     {
         Size size = PillSize(g, text);
-        int gap = (int)(6 * Scale) + _lineWidth;
+        int gap = (int)(6 * DpiScale) + _lineWidth;
         Rectangle area = Screen.FromRectangle(RectangleToScreen(_selection)).Bounds;
         area = RectangleToClient(area);
         int x = _selection.Right - size.Width;
