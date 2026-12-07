@@ -774,6 +774,26 @@ internal static class ShotTest
                 Save(settings, Path.Combine(directory, "settings-no-preview.png"));
             }
 
+            // 영역 고르기 화면(가짜 화면 그림 위에 안내 문구·크기 표시가 어떻게 보이는지)
+            Rectangle virtualScreen = SystemInformation.VirtualScreen;
+            using (var fake = new Bitmap(virtualScreen.Width, virtualScreen.Height))
+            {
+                using (var g = Graphics.FromImage(fake))
+                {
+                    g.Clear(Color.FromArgb(70, 110, 150));
+                    using var font = new Font(Theme.FontName, 28);
+                    for (int y = 40; y < fake.Height; y += 90)
+                        g.DrawString("The quick brown fox jumps over the lazy dog. 設定を保存しました。", font, Brushes.White, 40, y);
+                }
+                using var overlay = new OverlayForm(fake, virtualScreen, false, Color.FromArgb(0, 174, 255), 2, 43);
+                Rectangle monitor = overlay.MonitorArea;
+                using (var hint = overlay.RenderForTest(Rectangle.Empty, false))
+                    hint.Save(Path.Combine(directory, "overlay-hint.png"));
+                var pick = new Rectangle(monitor.Left + 200, monitor.Top + 210, 520, 70);
+                using (var drag = overlay.RenderForTest(pick, true))
+                    drag.Save(Path.Combine(directory, "overlay-drag.png"));
+            }
+
             // 번역 기록 창(예시 기록으로 모양만 확인. 실제 기록 파일은 건드리지 않는다)
             var sampleHistory = new List<HistoryEntry>
             {

@@ -23,12 +23,22 @@ internal sealed class OverlayForm : Form
     private bool _dragging;
     private Rectangle _selection;
 
+    // 안내 문구와 크기 표시. 좌표는 이 창 기준(가상 화면 왼쪽 위가 0,0)
+    private const string HintText = "끌어서 번역할 영역을 고르세요   ·   Esc 또는 오른쪽 클릭: 취소";
+    private readonly Rectangle _monitor;      // 단축키를 누를 때 마우스가 있던 모니터
+    private Rectangle _hintRect;              // 안내 문구를 그린 자리(지울 때 씀)
+    private Rectangle _sizeRect;              // 크기 표시를 그린 자리
+    private Font? _font;
+    private int _fontDpi;
+
     public OverlayForm(Bitmap shot, Rectangle virtualScreen, bool keepFocus, Color lineColor, int lineWidth, int dimPercent)
     {
         _shot = shot;
         _keepFocus = keepFocus;
         _lineColor = lineColor;
         _lineWidth = Math.Clamp(lineWidth, 1, 10);
+        _monitor = Screen.FromPoint(Cursor.Position).Bounds;
+        _monitor.Offset(-virtualScreen.X, -virtualScreen.Y);
         _dim = new Bitmap(shot);
         // 고르지 않은 부분을 어둡게 하는 정도(0~90%)를 검은색의 불투명도로 바꾼다
         int alpha = (int)Math.Round(Math.Clamp(dimPercent, 0, 90) * 255 / 100.0);
@@ -110,6 +120,95 @@ internal sealed class OverlayForm : Form
             using var pen = new Pen(_lineColor, _lineWidth);
             g.DrawRectangle(pen, outline);
         }
+
+        // 고르기 전에는 사용법을, 고르는 중에는 영역 크기를 보인다
+        if (!_dragging && _selection.IsEmpty)
+        {
+            _hintRect = HintRect(g);
+            if (_hintRect.IntersectsWith(e.ClipRectangle)) DrawPill(g, _hintRect, HintText);
+        }
+        else if (_dragging && _selection.Width > 0 && _selection.Height > 0)
+        {
+            string size = SizeText();
+            _sizeRect = SizeRect(g, size);
+            DrawPill(g, _sizeRect, size);
+        }
+    }
+
+    private float Scale => DeviceDpi / 96f;
+
+    /// <summary>점검용(--shot): 창을 띄우지 않고 선택 화면을 그림으로 그린다. 돌려주는 그림은 마우스가 있는 모니터 부분</summary>
+    internal Bitmap RenderForTest(Rectangle selection, bool dragging)
+    {
+        _selection = selection;
+        _dragging = dragging;
+        using var all = new Bitmap(_shot.Width, _shot.Height);
+        using (var g = Graphics.FromImage(all))
+            OnPaint(new PaintEventArgs(g, new Rectangle(Point.Empty, all.Size)));
+        return all.Clone(Rectangle.Intersect(_monitor, new Rectangle(Point.Empty, all.Size)), all.PixelFormat);
+    }
+
+    /// <summary>점검용: 마우스가 있는 모니터 영역(이 창 기준 좌표)</summary>
+    internal Rectangle MonitorArea => _monitor;
+
+    private Font LabelFont()
+    {
+        if (_font == null || _fontDpi != DeviceDpi)
+        {
+            _font?.Dispose();
+            _font = new Font(Theme.FontName, 14 * Scale, GraphicsUnit.Pixel);
+            _fontDpi = DeviceDpi;
+        }
+        return _font;
+    }
+
+    private string SizeText() => $"{_selection.Width} × {_selection.Height}";
+
+    /// <summary>글 둘레에 여백을 둔 둥근 상자 크기</summary>
+    private Size PillSize(Graphics g, string text)
+    {
+        Size text_ = TextRenderer.MeasureText(g, text, LabelFont(), Size.Empty, TextFormatFlags.NoPadding);
+        return new Size(text_.Width + (int)(24 * Scale), text_.Height + (int)(12 * Scale));
+    }
+
+    /// <summary>안내 문구 자리: 마우스가 있던 모니터의 위쪽 가운데</summary>
+    private Rectangle HintRect(Graphics g)
+    {
+        Size size = PillSize(g, HintText);
+        return new Rectangle(_monitor.Left + (_monitor.Width - size.Width) / 2, _monitor.Top + (int)(24 * Scale), size.Width, size.Height);
+    }
+
+    /// <summary>크기 표시 자리: 고른 영역 오른쪽 아래 바깥. 화면 밖으로 나가면 안쪽으로 들인다</summary>
+    private Rectangle SizeRect(Graphics g, string text)
+    {
+        Size size = PillSize(g, text);
+        int gap = (int)(6 * Scale) + _lineWidth;
+        Rectangle area = Screen.FromRectangle(RectangleToScreen(_selection)).Bounds;
+        area = RectangleToClient(area);
+        int x = _selection.Right - size.Width;
+        int y = _selection.Bottom + gap;
+        if (y + size.Height > area.Bottom) y = _selection.Bottom - size.Height - gap;
+        x = Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - size.Width));
+        y = Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - size.Height));
+        return new Rectangle(x, y, size.Width, size.Height);
+    }
+
+    private void DrawPill(Graphics g, Rectangle rect, string text)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int radius = rect.Height / 2;
+        using (var path = new GraphicsPath())
+        {
+            path.AddArc(rect.Left, rect.Top, radius * 2, rect.Height, 90, 180);
+            path.AddArc(rect.Right - radius * 2, rect.Top, radius * 2, rect.Height, 270, 180);
+            path.CloseFigure();
+            using var fill = new SolidBrush(Color.FromArgb(225, 28, 30, 36));
+            g.FillPath(fill, path);
+        }
+        g.SmoothingMode = smoothing;
+        TextRenderer.DrawText(g, text, LabelFont(), rect, Color.White,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -122,6 +221,7 @@ internal sealed class OverlayForm : Form
         if (e.Button != MouseButtons.Left) return;
         _dragging = true;
         _start = e.Location;
+        Invalidate(_hintRect);   // 고르기 시작하면 안내 문구를 지운다
         UpdateSelection(e.Location);
     }
 
@@ -160,15 +260,25 @@ internal sealed class OverlayForm : Form
         rect.Intersect(new Rectangle(0, 0, _shot.Width, _shot.Height));
         _selection = rect;
 
-        // 바뀐 부분만 다시 그린다
+        // 바뀐 부분만 다시 그린다(크기 표시가 있던 자리와 새로 그릴 자리 포함)
         var dirty = Rectangle.Union(old, rect);
         dirty.Inflate(_lineWidth + 4, _lineWidth + 4);
         Invalidate(dirty);
+        if (!_sizeRect.IsEmpty) Invalidate(_sizeRect);
+        if (!rect.IsEmpty)
+        {
+            using var g = CreateGraphics();
+            Invalidate(SizeRect(g, SizeText()));
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _dim.Dispose();
+        if (disposing)
+        {
+            _dim.Dispose();
+            _font?.Dispose();
+        }
         base.Dispose(disposing);
     }
 }
