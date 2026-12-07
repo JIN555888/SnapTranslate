@@ -1084,16 +1084,18 @@ internal sealed class SettingsForm : Form
     {
         string hotkey = _hotkey.Text.Trim();
         // 세 단축키 중 같은 조합이 있으면 하나만 동작하므로 막는다
-        var used = new List<string> { hotkey };
+        // "Win+Shift+Q" 와 "Shift+Win+Q" 처럼 순서만 다른 같은 조합도 같게 본다
+        var used = new List<string> { HotkeyWindow.Canonical(hotkey) };
         foreach (string extra in new[] { _repeatHotkey.Text.Trim(), _clipboardHotkey.Text.Trim() })
         {
             if (extra.Length == 0) continue;
-            if (used.Contains(extra, StringComparer.OrdinalIgnoreCase))
+            string canonical = HotkeyWindow.Canonical(extra);
+            if (used.Contains(canonical, StringComparer.OrdinalIgnoreCase))
             {
                 _message.Text = $"{extra} 를 두 곳에 지정했습니다. 단축키는 서로 달라야 합니다.";
                 return;
             }
-            used.Add(extra);
+            used.Add(canonical);
         }
         // 실제로 등록되는지 먼저 확인한다(다른 프로그램이 쓰는 조합이면 실패)
         if (!_tryRegisterHotkey(hotkey))

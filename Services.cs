@@ -259,6 +259,7 @@ internal static class Speech
     private static System.Media.SoundPlayer? _player;
     private static MemoryStream? _audio;
     private static int _generation;   // 소리를 만드는 사이에 다시 누르면 앞의 것은 버린다
+    private static object? _owner;    // 지금 읽고 있는 결과 창
 
     /// <summary>언어 코드("ko", "zh-CN" 등)에 맞는 음성. 지역까지 같은 것을 먼저, 없으면 언어만 같은 것</summary>
     private static VoiceInformation? FindVoice(string language)
@@ -270,9 +271,10 @@ internal static class Speech
     }
 
     /// <summary>글을 읽기 시작한다. 그 언어의 음성이 없으면 false</summary>
-    public static async Task<bool> SpeakAsync(string text, string language)
+    public static async Task<bool> SpeakAsync(string text, string language, object owner)
     {
         Stop();
+        _owner = owner;
         int generation = ++_generation;
         VoiceInformation? voice = FindVoice(language);
         if (voice == null) return false;
@@ -303,9 +305,16 @@ internal static class Speech
         return (long)stream.Size;
     }
 
+    /// <summary>owner 창이 읽던 것이면 멈춘다(다른 창이 읽는 것은 그대로 둔다)</summary>
+    public static void StopFor(object owner)
+    {
+        if (ReferenceEquals(_owner, owner)) Stop();
+    }
+
     /// <summary>읽던 것을 멈춘다</summary>
     public static void Stop()
     {
+        _owner = null;
         _generation++;
         _player?.Stop();
         _player?.Dispose();

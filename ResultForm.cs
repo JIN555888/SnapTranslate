@@ -213,7 +213,7 @@ internal sealed class ResultForm : Form
         _split.SplitterMoved += (_, _) => PlaceEngineLabel();
         _split.SizeChanged += (_, _) => PlaceEngineLabel();
         VisibleChanged += (_, _) => PlaceEngineLabel();
-        VisibleChanged += (_, _) => { if (!Visible && !_preview) Speech.Stop(); };   // 닫거나 숨기면 읽던 것을 멈춘다
+        VisibleChanged += (_, _) => { if (!Visible && !_preview) Speech.StopFor(this); };   // 닫거나 숨기면 이 창이 읽던 것을 멈춘다
 
         if (preview)
         {
@@ -856,11 +856,11 @@ internal sealed class ResultForm : Form
     private async Task SpeakAsync()
     {
         string text = _translated.Text.Trim();
-        if (text.Length == 0 || _preview) return;
+        if (text.Length == 0 || _preview || _translatedIsNote) return;
         string language = Theme.SelectedCode(_target);
         try
         {
-            if (!await Speech.SpeakAsync(text, language))
+            if (!await Speech.SpeakAsync(text, language, this))
                 _status.Text = $"{Theme.LangName(language)} 읽기 음성이 없습니다 (Windows 설정 → 시간 및 언어 → 음성)";
         }
         catch (Exception ex)
@@ -929,9 +929,11 @@ internal sealed class ResultForm : Form
                 _status.Text = "글자 인식 중…";
                 ShowBusy("화면에서 글자 읽는 중");
                 var ocrTimer = System.Diagnostics.Stopwatch.StartNew();
+                // 기다리는 사이에 새 캡처·복사한 글이 들어오면 _crop 이 바뀌므로 크기는 미리 잡아 둔다
+                Size cropSize = _crop.Size;
                 var ocr = await OcrService.RecognizeAsync(_crop, languages ?? []);
-                DebugLog.Write($"글자 인식 {_crop.Width}x{_crop.Height} {ocrTimer.ElapsedMilliseconds}ms 글자수={ocr.Text.Length} 엔진={ocr.Language}");
                 if (IsDisposed || generation != _generation) return;
+                DebugLog.Write($"글자 인식 {cropSize.Width}x{cropSize.Height} {ocrTimer.ElapsedMilliseconds}ms 글자수={ocr.Text.Length} 엔진={ocr.Language}");
                 SetText(_original, ocr.Text);
             }
             _retranslate.Enabled = true;
@@ -946,7 +948,8 @@ internal sealed class ResultForm : Form
         }
         catch (Exception ex)
         {
-            if (!IsDisposed)
+            // 그 사이 새 요청이 시작됐으면 그 결과를 덮어쓰지 않는다
+            if (!IsDisposed && generation == _generation)
             {
                 DebugLog.Error("글자 인식", ex);
                 _status.Text = "인식 실패: " + ex.Message;

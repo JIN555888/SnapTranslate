@@ -386,6 +386,22 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
         foreach (int id in _extra.Keys.ToList()) UnregisterExtra(id);
     }
 
+    /// <summary>
+    /// 단축키를 "Ctrl+Alt+Shift+Win+키" 순서의 한 가지 글로 바꾼다(같은 조합인지 비교용).
+    /// 형식이 틀렸으면 원래 글을 그대로 돌려준다
+    /// </summary>
+    public static string Canonical(string hotkey)
+    {
+        if (!TryParse(hotkey, out uint mods, out Keys key)) return hotkey.Trim();
+        var parts = new List<string>();
+        if ((mods & MOD_CONTROL) != 0) parts.Add("Ctrl");
+        if ((mods & MOD_ALT) != 0) parts.Add("Alt");
+        if ((mods & MOD_SHIFT) != 0) parts.Add("Shift");
+        if ((mods & MOD_WIN) != 0) parts.Add("Win");
+        parts.Add(key.ToString());
+        return string.Join("+", parts);
+    }
+
     private static bool TryParse(string text, out uint mods, out Keys key)
     {
         mods = 0;
@@ -443,7 +459,19 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripItem _repeatItem;
     private readonly ToolStripItem _clipboardItem;
 
-    private string? _releaseNotesUrl;   // 업데이트 직후 알림을 누르면 열 바뀐 점 페이지
+    private Action? _balloonClick;      // 지금 떠 있는 알림을 누르면 할 일(없으면 아무것도 안 함)
+    private bool _warned;               // 경고 알림을 띄운 적이 있는지(시작할 때 경고를 다른 알림으로 덮지 않으려고)
+
+    /// <summary>
+    /// 트레이 알림을 띄운다. 누르면 할 일은 마지막에 띄운 알림 것 하나만 기억한다
+    /// (다른 알림을 눌렀는데 앞 알림의 업데이트·페이지 열기가 실행되지 않게)
+    /// </summary>
+    private void Notify(int timeout, string title, string text, ToolTipIcon icon, Action? onClick = null)
+    {
+        _balloonClick = onClick;
+        if (icon == ToolTipIcon.Warning) _warned = true;
+        _tray.ShowBalloonTip(timeout, title, text, icon);
+    }
 
     public TrayContext(bool afterUpdate = false)
     {
@@ -474,38 +502,39 @@ internal sealed class TrayContext : ApplicationContext
 
         _hotkey.Pressed += StartCapture;
         if (configError != null)
-            _tray.ShowBalloonTip(5000, "SnapTranslate", "config.json 을 읽지 못해 기본값으로 실행합니다: " + configError, ToolTipIcon.Warning);
+            Notify(5000, "SnapTranslate", "config.json 을 읽지 못해 기본값으로 실행합니다: " + configError, ToolTipIcon.Warning);
         else if (!RegisterHotkeyLogged())
-            _tray.ShowBalloonTip(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 다른 프로그램이 쓰고 있거나 형식이 잘못됐습니다. config.json 의 Hotkey 를 바꾸세요.", ToolTipIcon.Warning);
+            Notify(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 다른 프로그램이 쓰고 있거나 형식이 잘못됐습니다. config.json 의 Hotkey 를 바꾸세요.", ToolTipIcon.Warning);
         else if (_config.ShowStartupNotice)
             // 시작 안내는 설정에서 켠 경우에만 보인다. 위의 실패 경고는 설정과 관계없이 항상 보인다
-            _tray.ShowBalloonTip(2500, "SnapTranslate", $"{_config.Hotkey} 를 누르고 마우스로 영역을 끌어 선택하세요.", ToolTipIcon.Info);
+            Notify(2500, "SnapTranslate", $"{_config.Hotkey} 를 누르고 마우스로 영역을 끌어 선택하세요.", ToolTipIcon.Info);
 
         if (configError != null) _hotkey.Register(_config.Hotkey);
         RegisterExtraHotkeys();
 
-        _tray.BalloonTipClicked += async (_, _) =>
+        _tray.BalloonTipClicked += (_, _) =>
         {
-            // 새 버전 알림을 누르면 업데이트할지 묻고 설치한다
-            if (_pendingUpdate is not { } update) return;
-            _pendingUpdate = null;
-            await UpdateService.RunInteractiveAsync(null, update, _ => { });
+            Action? click = _balloonClick;
+            _balloonClick = null;
+            click?.Invoke();
         };
-        if (afterUpdate && AppInfo.RepoUrl.Length > 0)
+        if (afterUpdate)
         {
-            // 업데이트로 다시 시작했으면 무엇이 바뀌었는지 볼 수 있게 알려 준다
-            _releaseNotesUrl = $"{AppInfo.RepoUrl}/releases/tag/v{AppInfo.VersionText}";
-            _tray.ShowBalloonTip(8000, "SnapTranslate", $"{AppInfo.VersionText} 버전으로 업데이트했습니다. 이 알림을 누르면 바뀐 점을 봅니다.", ToolTipIcon.Info);
-            _tray.BalloonTipClicked += (_, _) =>
-            {
-                if (_releaseNotesUrl is not { } url) return;
-                _releaseNotesUrl = null;
-                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-                catch (Exception ex) { DebugLog.Error("바뀐 점 열기", ex); }
-            };
-            _tray.BalloonTipClosed += (_, _) => _releaseNotesUrl = null;
+            // 시작할 때 경고를 띄웠으면 그 경고를 덮지 않게 바뀐 점 알림은 띄우지 않는다
+            if (!_warned && AppInfo.RepoUrl.Length > 0) ShowReleaseNotesNotice();
         }
         else if (_config.CheckUpdateOnStart && AppInfo.Repo.Length > 0) CheckUpdateOnStart();
+    }
+
+    /// <summary>업데이트로 다시 시작했으면 무엇이 바뀌었는지 볼 수 있게 알려 준다</summary>
+    private void ShowReleaseNotesNotice()
+    {
+        string url = $"{AppInfo.RepoUrl}/releases/tag/v{AppInfo.VersionText}";
+        Notify(8000, "SnapTranslate", $"{AppInfo.VersionText} 버전으로 업데이트했습니다. 이 알림을 누르면 바뀐 점을 봅니다.", ToolTipIcon.Info, () =>
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception ex) { DebugLog.Error("바뀐 점 열기", ex); }
+        });
     }
 
     /// <summary>보조 단축키를 건다. 실패한 것이 있으면 알림으로 알려 준다</summary>
@@ -519,7 +548,7 @@ internal sealed class TrayContext : ApplicationContext
         UpdateMenuTexts();
         foreach (string hotkey in failed) DebugLog.Write($"보조 단축키 {hotkey} 등록 실패");
         if (failed.Count > 0)
-            _tray.ShowBalloonTip(5000, "SnapTranslate", $"단축키 {string.Join(", ", failed)} 등록 실패. 설정에서 다른 조합을 고르세요.", ToolTipIcon.Warning);
+            Notify(5000, "SnapTranslate", $"단축키 {string.Join(", ", failed)} 등록 실패. 설정에서 다른 조합을 고르세요.", ToolTipIcon.Warning);
     }
 
     /// <summary>트레이 메뉴 글에 단축키를 같이 보인다</summary>
@@ -561,7 +590,13 @@ internal sealed class TrayContext : ApplicationContext
         if (!result.Available) return;
         _pendingUpdate = result;
         _updateItem.Text = $"업데이트 ({result.LatestVersion})…";
-        _tray.ShowBalloonTip(8000, "SnapTranslate", result.Message + " 이 알림을 누르면 업데이트합니다.", ToolTipIcon.Info);
+        // 새 버전 알림을 누르면 업데이트할지 묻고 설치한다
+        Notify(8000, "SnapTranslate", result.Message + " 이 알림을 누르면 업데이트합니다.", ToolTipIcon.Info, async () =>
+        {
+            if (_pendingUpdate is not { } update) return;
+            _pendingUpdate = null;
+            await UpdateService.RunInteractiveAsync(null, update, _ => { });
+        });
     }
 
     /// <summary>트레이 메뉴의 "업데이트 확인": 새 버전이 있으면 설치할지 묻고, 없으면 결과만 알려 준다</summary>
@@ -603,7 +638,7 @@ internal sealed class TrayContext : ApplicationContext
         {
             // 취소했거나 실패했으면 원래 단축키를 다시 건다
             if (!_hotkey.Register(_config.Hotkey))
-                _tray.ShowBalloonTip(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 설정에서 다른 단축키를 고르세요.", ToolTipIcon.Warning);
+                Notify(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 설정에서 다른 단축키를 고르세요.", ToolTipIcon.Warning);
             RegisterExtraHotkeys();
             _settingsOpen = false;
         }
@@ -741,7 +776,7 @@ internal sealed class TrayContext : ApplicationContext
         text = text.Trim();
         if (text.Length == 0)
         {
-            _tray.ShowBalloonTip(3000, "SnapTranslate", "복사한 글이 없습니다. 번역할 글을 먼저 복사(Ctrl+C)하세요.", ToolTipIcon.Info);
+            Notify(3000, "SnapTranslate", "복사한 글이 없습니다. 번역할 글을 먼저 복사(Ctrl+C)하세요.", ToolTipIcon.Info);
             return;
         }
         if (text.Length > MaxClipboardChars) text = text[..MaxClipboardChars];
