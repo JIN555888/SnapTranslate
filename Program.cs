@@ -71,6 +71,9 @@ internal sealed class AppConfig
     /// <summary>지난번 고른 영역을 다시 찍어 번역하는 단축키. 빈 글이면 쓰지 않는다</summary>
     public string RepeatHotkey { get; set; } = "";
 
+    /// <summary>복사해 둔 글(클립보드)을 번역하는 단축키. 빈 글이면 쓰지 않는다</summary>
+    public string ClipboardHotkey { get; set; } = "";
+
     /// <summary>마지막으로 고른 영역(화면 좌표 "x,y,가로,세로"). 같은 영역 다시 번역에 쓴다</summary>
     public string LastRegion { get; set; } = "";
 
@@ -324,6 +327,7 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
 
     // 캡처 단축키 말고 따로 거는 단축키(같은 영역 다시 번역 등). 번호 → 누르면 할 일
     public const int RepeatId = 3;
+    public const int ClipboardId = 4;
     private readonly Dictionary<int, Action> _extra = new();
 
     public HotkeyWindow() => CreateHandle(new CreateParams());
@@ -437,6 +441,7 @@ internal sealed class TrayContext : ApplicationContext
     private ResultForm? _lastResult;  // 가장 최근에 연 결과 창(같은 창 재사용용)
     private readonly ToolStripItem _captureItem;
     private readonly ToolStripItem _repeatItem;
+    private readonly ToolStripItem _clipboardItem;
 
     public TrayContext()
     {
@@ -449,6 +454,7 @@ internal sealed class TrayContext : ApplicationContext
         var menu = new ContextMenuStrip();
         _captureItem = menu.Items.Add($"영역 캡처 번역 ({_config.Hotkey})", null, (_, _) => StartCapture());
         _repeatItem = menu.Items.Add("같은 영역 다시 번역", null, (_, _) => RepeatCapture());
+        _clipboardItem = menu.Items.Add("복사한 글 번역", null, (_, _) => TranslateClipboard());
         menu.Items.Add("번역 기록…", null, (_, _) => OpenHistory());
         menu.Items.Add("설정…", null, (_, _) => OpenSettings());
         _updateItem = menu.Items.Add("업데이트 확인", null, (_, _) => CheckUpdateFromMenu());
@@ -492,6 +498,8 @@ internal sealed class TrayContext : ApplicationContext
         var failed = new List<string>();
         if (!_hotkey.RegisterExtra(HotkeyWindow.RepeatId, _config.RepeatHotkey, RepeatCapture))
             failed.Add(_config.RepeatHotkey);
+        if (!_hotkey.RegisterExtra(HotkeyWindow.ClipboardId, _config.ClipboardHotkey, TranslateClipboard))
+            failed.Add(_config.ClipboardHotkey);
         UpdateMenuTexts();
         foreach (string hotkey in failed) DebugLog.Write($"보조 단축키 {hotkey} 등록 실패");
         if (failed.Count > 0)
@@ -503,6 +511,7 @@ internal sealed class TrayContext : ApplicationContext
     {
         _captureItem.Text = $"영역 캡처 번역 ({_config.Hotkey})";
         _repeatItem.Text = "같은 영역 다시 번역" + (_config.RepeatHotkey.Length > 0 ? $" ({_config.RepeatHotkey})" : "");
+        _clipboardItem.Text = "복사한 글 번역" + (_config.ClipboardHotkey.Length > 0 ? $" ({_config.ClipboardHotkey})" : "");
         _tray.Text = $"SnapTranslate ({_config.Hotkey})";
     }
 
@@ -694,6 +703,43 @@ internal sealed class TrayContext : ApplicationContext
         {
             _capturing = false;
         }
+    }
+
+    // 클립보드 글이 너무 길면 번역기가 거절하거나 오래 걸리므로 앞부분만 번역한다
+    private const int MaxClipboardChars = 5000;
+
+    /// <summary>복사해 둔 글(클립보드)을 번역해 결과 창에 보인다. 창은 마우스 근처에 뜬다</summary>
+    private void TranslateClipboard()
+    {
+        if (_capturing || _settingsOpen) return;
+        string text = "";
+        try
+        {
+            if (Clipboard.ContainsText()) text = Clipboard.GetText();
+        }
+        catch (Exception ex)
+        {
+            // 다른 프로그램이 클립보드를 잡고 있으면 읽지 못할 수 있다
+            DebugLog.Error("클립보드 읽기", ex);
+        }
+        text = text.Trim();
+        if (text.Length == 0)
+        {
+            _tray.ShowBalloonTip(3000, "SnapTranslate", "복사한 글이 없습니다. 번역할 글을 먼저 복사(Ctrl+C)하세요.", ToolTipIcon.Info);
+            return;
+        }
+        if (text.Length > MaxClipboardChars) text = text[..MaxClipboardChars];
+        DebugLog.Write($"=== 복사한 글 번역 글자수={text.Length}");
+
+        var anchor = new Rectangle(Cursor.Position, new Size(1, 1));
+        if (_config.ReuseWindow && _lastResult is { IsDisposed: false })
+        {
+            _lastResult.LoadText(text, anchor);
+            return;
+        }
+        var result = new ResultForm(_config, anchor, null, OpenSettings);
+        _lastResult = result;
+        result.LoadText(text, anchor);
     }
 
     /// <summary>잘라 낸 그림을 결과 창에 넣어 인식·번역을 시작한다. 그림은 결과 창이 가져간다</summary>

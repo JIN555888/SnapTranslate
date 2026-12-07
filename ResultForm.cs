@@ -843,12 +843,42 @@ internal sealed class ResultForm : Form
     }
 
     /// <summary>
+    /// 화면 그림 없이 글을 바로 번역한다(복사한 글 번역). 새 창이면 띄우고, 열려 있는 창이면 내용을 바꾼다.
+    /// 원문 언어를 바꾸면 다시 인식할 그림이 없으므로 다시 번역만 한다.
+    /// </summary>
+    public void LoadText(string text, Rectangle anchor)
+    {
+        _generation++;   // 진행 중이던 이전 요청 결과는 버린다
+        _crop?.Dispose();
+        _crop = null;
+        _anchor = anchor;
+
+        _autoCloseArmed = false;
+        _suppressEvents = true;
+        Theme.SelectLang(_source, _config.SourceLang);
+        Theme.SelectLang(_target, _config.TargetLang);
+        _suppressEvents = false;
+        SetText(_original, text);
+        _retranslate.Enabled = true;
+
+        if (_config.PositionMode != "Custom") Location = Place();
+        if (!Visible) Show();
+        if (!_keepFocus) Activate();
+        _ = TranslateAsync(true);
+    }
+
+    /// <summary>
     /// 고른 원문 언어로 글자를 인식한 뒤 번역한다.
     /// initial 이면 설정의 "원문이 번역 언어일 때" 규칙을 적용한다.
     /// </summary>
     private async Task RecognizeAndTranslateAsync(bool initial)
     {
-        if (_crop == null) return;
+        if (_crop == null)
+        {
+            // 복사한 글을 번역하는 창은 다시 인식할 그림이 없으므로 원문 칸의 글을 다시 번역한다
+            if (!_preview) await TranslateAsync(initial);
+            return;
+        }
         int generation = ++_generation;
         string source = Theme.SelectedCode(_source);
         string note = "";
