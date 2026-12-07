@@ -1,4 +1,6 @@
-# SnapTranslate
+<p align="center"><img src="docs/logo.png" width="112" alt="SnapTranslate 로고"></p>
+
+<h1 align="center">SnapTranslate</h1>
 
 단축키를 누르고 마우스로 화면을 끌면, 그 안의 글자를 읽어서 바로 번역해 주는 Windows 프로그램입니다.
 게임, 영상, 이미지, PDF 처럼 글자를 복사할 수 없는 화면도 번역할 수 있습니다.
