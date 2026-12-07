@@ -910,12 +910,14 @@ internal sealed class ResultForm : Form
         int generation = ++_generation;
         string source = Theme.SelectedCode(_source);
         string note = "";
+        var settings = OcrSettings.From(_config);
         try
         {
-            string[]? languages;   // 빈 배열 = 설치된 모든 언어로 읽어 가장 맞는 것을 고름, null = 다시 인식하지 않음
+            // 설정의 언어 목록(우선순위 순서, 비어 있으면 읽을 수 있는 모든 언어), null = 다시 인식하지 않음
+            string[]? languages;
             if (source == "auto")
-                languages = [];
-            else if (OcrService.CanRead(source))
+                languages = _config.OcrLanguages.ToArray();
+            else if (OcrService.CanRead(source, settings))
                 languages = [source];
             else
             {
@@ -931,9 +933,11 @@ internal sealed class ResultForm : Form
                 var ocrTimer = System.Diagnostics.Stopwatch.StartNew();
                 // 기다리는 사이에 새 캡처·복사한 글이 들어오면 _crop 이 바뀌므로 크기는 미리 잡아 둔다
                 Size cropSize = _crop.Size;
-                var ocr = await OcrService.RecognizeAsync(_crop, languages ?? []);
+                var ocr = await OcrService.RecognizeAsync(_crop, languages ?? [], settings);
                 if (IsDisposed || generation != _generation) return;
-                DebugLog.Write($"글자 인식 {cropSize.Width}x{cropSize.Height} {ocrTimer.ElapsedMilliseconds}ms 글자수={ocr.Text.Length} 엔진={ocr.Language}");
+                DebugLog.Write($"글자 인식 {cropSize.Width}x{cropSize.Height} {ocrTimer.ElapsedMilliseconds}ms 글자수={ocr.Text.Length} 엔진={ocr.Language} 방식={settings.Engine}/{settings.Mode}");
+                // 고른 엔진을 못 써서 Windows 인식으로 대신 읽었으면 상태 줄에 알린다
+                if (ocr.Note.Length > 0) note += " · " + ocr.Note;
                 SetText(_original, ocr.Text);
             }
             _retranslate.Enabled = true;

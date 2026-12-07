@@ -14,7 +14,7 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
 
     <!-- 실행 파일 속성(파일 정보)에 들어가는 값. 버전을 올릴 때는 Version 만 바꾼다 -->
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
     <!-- 제품 버전을 "1.2.3+커밋해시" 가 아닌 "1.2.3" 으로 둔다(코드 서명 때 버전을 맞춰 보기 위함) -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>SnapTranslate</Product>
@@ -30,5 +30,20 @@
     <!-- 트레이·설정 창 아이콘으로 쓰려고 실행 파일 안에도 넣는다 (tools\make-icon.ps1 로 생성) -->
     <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      PaddleOCR 모델을 돌리는 라이브러리(Apache-2.0). 모델 파일은 사용자가 설정에서 고를 때 내려받으므로
+      패키지에 든 모델을 출력 폴더로 복사하는 빌드 단계(build)는 쓰지 않는다
+    -->
+    <PackageReference Include="RapidOcrNet" Version="4.2.0" ExcludeAssets="build" />
+  </ItemGroup>
+
+  <!-- ONNX Runtime 패키지의 링크용 파일(.lib)은 실행에 쓰지 않으므로 배포 폴더에 넣지 않는다 -->
+  <Target Name="RemoveNativeImportLibraries" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.lib'" />
+    </ItemGroup>
+  </Target>
 
 </Project>
