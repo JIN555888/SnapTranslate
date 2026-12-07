@@ -57,7 +57,7 @@ internal static class Program
         }
 
         UpdateService.CleanupOldFiles();
-        Application.Run(new TrayContext());
+        Application.Run(new TrayContext(afterUpdate: args.Length >= 1 && args[0] == "--after-update"));
         return 0;
     }
 }
@@ -67,6 +67,15 @@ internal sealed class AppConfig
 {
     /// <summary>캡처 단축키. 예: Ctrl+Alt+T, Win+Shift+Z, Ctrl+F9</summary>
     public string Hotkey { get; set; } = "Win+Shift+Q";
+
+    /// <summary>지난번 고른 영역을 다시 찍어 번역하는 단축키. 빈 글이면 쓰지 않는다</summary>
+    public string RepeatHotkey { get; set; } = "";
+
+    /// <summary>복사해 둔 글(클립보드)을 번역하는 단축키. 빈 글이면 쓰지 않는다</summary>
+    public string ClipboardHotkey { get; set; } = "";
+
+    /// <summary>마지막으로 고른 영역(화면 좌표 "x,y,가로,세로"). 같은 영역 다시 번역에 쓴다</summary>
+    public string LastRegion { get; set; } = "";
 
     /// <summary>번역 결과 언어</summary>
     public string TargetLang { get; set; } = "ko";
@@ -316,6 +325,11 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
     private bool _escapeRegistered;
     private Action? _onEscape;
 
+    // 캡처 단축키 말고 따로 거는 단축키(같은 영역 다시 번역 등). 번호 → 누르면 할 일
+    public const int RepeatId = 3;
+    public const int ClipboardId = 4;
+    private readonly Dictionary<int, Action> _extra = new();
+
     public HotkeyWindow() => CreateHandle(new CreateParams());
 
     /// <summary>"Ctrl+Alt+T" 같은 문자열을 등록한다. 실패하면 false</summary>
@@ -347,6 +361,47 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
         _onEscape = null;
     }
 
+    /// <summary>
+    /// 보조 단축키를 건다. 빈 글이면 해제만 하고 true.
+    /// 형식이 틀렸거나 다른 프로그램이 쓰고 있으면 false
+    /// </summary>
+    public bool RegisterExtra(int id, string hotkey, Action action)
+    {
+        UnregisterExtra(id);
+        if (hotkey.Trim().Length == 0) return true;
+        if (!TryParse(hotkey, out uint mods, out Keys key)) return false;
+        if (!RegisterHotKey(Handle, id, mods | MOD_NOREPEAT, (uint)key)) return false;
+        _extra[id] = action;
+        return true;
+    }
+
+    public void UnregisterExtra(int id)
+    {
+        if (_extra.Remove(id)) UnregisterHotKey(Handle, id);
+    }
+
+    /// <summary>보조 단축키를 모두 해제한다(설정 창에서 키를 새로 누르는 동안)</summary>
+    public void UnregisterAllExtra()
+    {
+        foreach (int id in _extra.Keys.ToList()) UnregisterExtra(id);
+    }
+
+    /// <summary>
+    /// 단축키를 "Ctrl+Alt+Shift+Win+키" 순서의 한 가지 글로 바꾼다(같은 조합인지 비교용).
+    /// 형식이 틀렸으면 원래 글을 그대로 돌려준다
+    /// </summary>
+    public static string Canonical(string hotkey)
+    {
+        if (!TryParse(hotkey, out uint mods, out Keys key)) return hotkey.Trim();
+        var parts = new List<string>();
+        if ((mods & MOD_CONTROL) != 0) parts.Add("Ctrl");
+        if ((mods & MOD_ALT) != 0) parts.Add("Alt");
+        if ((mods & MOD_SHIFT) != 0) parts.Add("Shift");
+        if ((mods & MOD_WIN) != 0) parts.Add("Win");
+        parts.Add(key.ToString());
+        return string.Join("+", parts);
+    }
+
     private static bool TryParse(string text, out uint mods, out Keys key)
     {
         mods = 0;
@@ -375,12 +430,15 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
             Pressed?.Invoke();
         else if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == EscapeId)
             _onEscape?.Invoke();
+        else if (m.Msg == WM_HOTKEY && _extra.TryGetValue(m.WParam.ToInt32(), out Action? action))
+            action();
         base.WndProc(ref m);
     }
 
     public void Dispose()
     {
         Unregister();
+        UnregisterAllExtra();
         DestroyHandle();
     }
 }
@@ -398,8 +456,24 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripItem _updateItem;
     private ResultForm? _lastResult;  // 가장 최근에 연 결과 창(같은 창 재사용용)
     private readonly ToolStripItem _captureItem;
+    private readonly ToolStripItem _repeatItem;
+    private readonly ToolStripItem _clipboardItem;
 
-    public TrayContext()
+    private Action? _balloonClick;      // 지금 떠 있는 알림을 누르면 할 일(없으면 아무것도 안 함)
+    private bool _warned;               // 경고 알림을 띄운 적이 있는지(시작할 때 경고를 다른 알림으로 덮지 않으려고)
+
+    /// <summary>
+    /// 트레이 알림을 띄운다. 누르면 할 일은 마지막에 띄운 알림 것 하나만 기억한다
+    /// (다른 알림을 눌렀는데 앞 알림의 업데이트·페이지 열기가 실행되지 않게)
+    /// </summary>
+    private void Notify(int timeout, string title, string text, ToolTipIcon icon, Action? onClick = null)
+    {
+        _balloonClick = onClick;
+        if (icon == ToolTipIcon.Warning) _warned = true;
+        _tray.ShowBalloonTip(timeout, title, text, icon);
+    }
+
+    public TrayContext(bool afterUpdate = false)
     {
         _config = AppConfig.Load(out string? configError);
         _config.Normalize();
@@ -409,6 +483,8 @@ internal sealed class TrayContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         _captureItem = menu.Items.Add($"영역 캡처 번역 ({_config.Hotkey})", null, (_, _) => StartCapture());
+        _repeatItem = menu.Items.Add("같은 영역 다시 번역", null, (_, _) => RepeatCapture());
+        _clipboardItem = menu.Items.Add("복사한 글 번역", null, (_, _) => TranslateClipboard());
         menu.Items.Add("번역 기록…", null, (_, _) => OpenHistory());
         menu.Items.Add("설정…", null, (_, _) => OpenSettings());
         _updateItem = menu.Items.Add("업데이트 확인", null, (_, _) => CheckUpdateFromMenu());
@@ -426,23 +502,62 @@ internal sealed class TrayContext : ApplicationContext
 
         _hotkey.Pressed += StartCapture;
         if (configError != null)
-            _tray.ShowBalloonTip(5000, "SnapTranslate", "config.json 을 읽지 못해 기본값으로 실행합니다: " + configError, ToolTipIcon.Warning);
+            Notify(5000, "SnapTranslate", "config.json 을 읽지 못해 기본값으로 실행합니다: " + configError, ToolTipIcon.Warning);
         else if (!RegisterHotkeyLogged())
-            _tray.ShowBalloonTip(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 다른 프로그램이 쓰고 있거나 형식이 잘못됐습니다. config.json 의 Hotkey 를 바꾸세요.", ToolTipIcon.Warning);
+            Notify(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 다른 프로그램이 쓰고 있거나 형식이 잘못됐습니다. config.json 의 Hotkey 를 바꾸세요.", ToolTipIcon.Warning);
         else if (_config.ShowStartupNotice)
             // 시작 안내는 설정에서 켠 경우에만 보인다. 위의 실패 경고는 설정과 관계없이 항상 보인다
-            _tray.ShowBalloonTip(2500, "SnapTranslate", $"{_config.Hotkey} 를 누르고 마우스로 영역을 끌어 선택하세요.", ToolTipIcon.Info);
+            Notify(2500, "SnapTranslate", $"{_config.Hotkey} 를 누르고 마우스로 영역을 끌어 선택하세요.", ToolTipIcon.Info);
 
         if (configError != null) _hotkey.Register(_config.Hotkey);
+        RegisterExtraHotkeys();
 
-        _tray.BalloonTipClicked += async (_, _) =>
+        _tray.BalloonTipClicked += (_, _) =>
         {
-            // 새 버전 알림을 누르면 업데이트할지 묻고 설치한다
-            if (_pendingUpdate is not { } update) return;
-            _pendingUpdate = null;
-            await UpdateService.RunInteractiveAsync(null, update, _ => { });
+            Action? click = _balloonClick;
+            _balloonClick = null;
+            click?.Invoke();
         };
-        if (_config.CheckUpdateOnStart && AppInfo.Repo.Length > 0) CheckUpdateOnStart();
+        if (afterUpdate)
+        {
+            // 시작할 때 경고를 띄웠으면 그 경고를 덮지 않게 바뀐 점 알림은 띄우지 않는다
+            if (!_warned && AppInfo.RepoUrl.Length > 0) ShowReleaseNotesNotice();
+        }
+        else if (_config.CheckUpdateOnStart && AppInfo.Repo.Length > 0) CheckUpdateOnStart();
+    }
+
+    /// <summary>업데이트로 다시 시작했으면 무엇이 바뀌었는지 볼 수 있게 알려 준다</summary>
+    private void ShowReleaseNotesNotice()
+    {
+        string url = $"{AppInfo.RepoUrl}/releases/tag/v{AppInfo.VersionText}";
+        Notify(8000, "SnapTranslate", $"{AppInfo.VersionText} 버전으로 업데이트했습니다. 이 알림을 누르면 바뀐 점을 봅니다.", ToolTipIcon.Info, () =>
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception ex) { DebugLog.Error("바뀐 점 열기", ex); }
+        });
+    }
+
+    /// <summary>보조 단축키를 건다. 실패한 것이 있으면 알림으로 알려 준다</summary>
+    private void RegisterExtraHotkeys()
+    {
+        var failed = new List<string>();
+        if (!_hotkey.RegisterExtra(HotkeyWindow.RepeatId, _config.RepeatHotkey, RepeatCapture))
+            failed.Add(_config.RepeatHotkey);
+        if (!_hotkey.RegisterExtra(HotkeyWindow.ClipboardId, _config.ClipboardHotkey, TranslateClipboard))
+            failed.Add(_config.ClipboardHotkey);
+        UpdateMenuTexts();
+        foreach (string hotkey in failed) DebugLog.Write($"보조 단축키 {hotkey} 등록 실패");
+        if (failed.Count > 0)
+            Notify(5000, "SnapTranslate", $"단축키 {string.Join(", ", failed)} 등록 실패. 설정에서 다른 조합을 고르세요.", ToolTipIcon.Warning);
+    }
+
+    /// <summary>트레이 메뉴 글에 단축키를 같이 보인다</summary>
+    private void UpdateMenuTexts()
+    {
+        _captureItem.Text = $"영역 캡처 번역 ({_config.Hotkey})";
+        _repeatItem.Text = "같은 영역 다시 번역" + (_config.RepeatHotkey.Length > 0 ? $" ({_config.RepeatHotkey})" : "");
+        _clipboardItem.Text = "복사한 글 번역" + (_config.ClipboardHotkey.Length > 0 ? $" ({_config.ClipboardHotkey})" : "");
+        _tray.Text = $"SnapTranslate ({_config.Hotkey})";
     }
 
     private bool RegisterHotkeyLogged()
@@ -475,7 +590,13 @@ internal sealed class TrayContext : ApplicationContext
         if (!result.Available) return;
         _pendingUpdate = result;
         _updateItem.Text = $"업데이트 ({result.LatestVersion})…";
-        _tray.ShowBalloonTip(8000, "SnapTranslate", result.Message + " 이 알림을 누르면 업데이트합니다.", ToolTipIcon.Info);
+        // 새 버전 알림을 누르면 업데이트할지 묻고 설치한다
+        Notify(8000, "SnapTranslate", result.Message + " 이 알림을 누르면 업데이트합니다.", ToolTipIcon.Info, async () =>
+        {
+            if (_pendingUpdate is not { } update) return;
+            _pendingUpdate = null;
+            await UpdateService.RunInteractiveAsync(null, update, _ => { });
+        });
     }
 
     /// <summary>트레이 메뉴의 "업데이트 확인": 새 버전이 있으면 설치할지 묻고, 없으면 결과만 알려 준다</summary>
@@ -495,14 +616,13 @@ internal sealed class TrayContext : ApplicationContext
         _settingsOpen = true;
         // 설정 창에서 단축키를 새로 누를 때 기존 단축키가 캡처를 띄우지 않게 잠시 해제한다
         _hotkey.Unregister();
+        _hotkey.UnregisterAllExtra();
         try
         {
             using var dialog = new SettingsForm(_config, _hotkey.Register);
             if (dialog.ShowDialog() == DialogResult.OK)
             {
                 DebugLog.Write("설정 저장");
-                _captureItem.Text = $"영역 캡처 번역 ({_config.Hotkey})";
-                _tray.Text = $"SnapTranslate ({_config.Hotkey})";
                 foreach (var form in Application.OpenForms.OfType<ResultForm>().ToList())
                 {
                     form.ApplyOpacity();
@@ -518,7 +638,8 @@ internal sealed class TrayContext : ApplicationContext
         {
             // 취소했거나 실패했으면 원래 단축키를 다시 건다
             if (!_hotkey.Register(_config.Hotkey))
-                _tray.ShowBalloonTip(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 설정에서 다른 단축키를 고르세요.", ToolTipIcon.Warning);
+                Notify(5000, "SnapTranslate", $"단축키 {_config.Hotkey} 등록 실패. 설정에서 다른 단축키를 고르세요.", ToolTipIcon.Warning);
+            RegisterExtraHotkeys();
             _settingsOpen = false;
         }
     }
@@ -561,22 +682,8 @@ internal sealed class TrayContext : ApplicationContext
             // 잘라 낸 그림은 결과 창이 가져간다(원문 언어를 바꾸면 다시 인식해야 하므로)
             var crop = shot.Clone(selection, shot.PixelFormat);
             var anchor = new Rectangle(selection.X + screen.X, selection.Y + screen.Y, selection.Width, selection.Height);
-
-            // "같은 창에 계속 표시" 설정이면 열려 있는 결과 창에 새 캡처를 넣는다
-            if (_config.ReuseWindow && _lastResult is { IsDisposed: false })
-            {
-                DebugLog.Write("결과 창 재사용");
-                _lastResult.LoadCapture(crop, anchor);
-                return;
-            }
-
-            timer.Restart();
-            var result = new ResultForm(_config, anchor, crop, OpenSettings);
-            _lastResult = result;
-            result.Show();
-            if (!_config.KeepFocusOnApp) result.Activate();
-            DebugLog.Write($"결과 창 새로 만들어 표시 {timer.ElapsedMilliseconds}ms 맨 앞 창: {DebugLog.Foreground()}");
-            result.Start();
+            RememberRegion(anchor);
+            ShowResult(crop, anchor);
         }
         catch (Exception ex)
         {
@@ -587,6 +694,152 @@ internal sealed class TrayContext : ApplicationContext
         {
             _capturing = false;
         }
+    }
+
+    /// <summary>
+    /// 지난번 고른 영역을 선택 화면 없이 다시 찍어 번역한다(게임 자막·대화창처럼 같은 자리를 계속 볼 때).
+    /// 고른 적이 없거나 그 영역이 지금 화면 밖이면 영역부터 고르게 한다.
+    /// </summary>
+    private async void RepeatCapture()
+    {
+        if (_capturing || _settingsOpen) return;
+        if (!TryParseRegion(_config.LastRegion, out Rectangle region))
+        {
+            StartCapture();
+            return;
+        }
+        region.Intersect(SystemInformation.VirtualScreen);
+        if (region.Width < 5 || region.Height < 5)
+        {
+            StartCapture();
+            return;
+        }
+
+        _capturing = true;
+        try
+        {
+            DebugLog.Write($"=== 같은 영역 다시 번역 {region.Width}x{region.Height} 맨 앞 창: {DebugLog.Foreground()}");
+            _hitchWatcher.Start();
+
+            // 결과 창이 그 자리를 덮고 있으면 잠깐 투명하게 해서 결과 창이 같이 찍히지 않게 한다
+            var covering = Application.OpenForms.OfType<ResultForm>()
+                .Where(form => form.Visible && form.Bounds.IntersectsWith(region)).ToList();
+            var opacity = covering.Select(form => form.Opacity).ToList();
+            var crop = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb);
+            try
+            {
+                foreach (var form in covering) form.Opacity = 0;
+                if (covering.Count > 0) await Task.Delay(80);   // 화면에 반영될 때까지 잠깐 기다린다
+                using var g = Graphics.FromImage(crop);
+                g.CopyFromScreen(region.Location, Point.Empty, region.Size);
+            }
+            catch
+            {
+                crop.Dispose();
+                throw;
+            }
+            finally
+            {
+                for (int i = 0; i < covering.Count; i++)
+                    if (!covering[i].IsDisposed) covering[i].Opacity = opacity[i];
+            }
+            ShowResult(crop, region);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Error("같은 영역 다시 번역", ex);
+            MessageBox.Show("캡처 실패: " + ex.Message, "SnapTranslate");
+        }
+        finally
+        {
+            _capturing = false;
+        }
+    }
+
+    // 클립보드 글이 너무 길면 번역기가 거절하거나 오래 걸리므로 앞부분만 번역한다
+    private const int MaxClipboardChars = 5000;
+
+    /// <summary>복사해 둔 글(클립보드)을 번역해 결과 창에 보인다. 창은 마우스 근처에 뜬다</summary>
+    private void TranslateClipboard()
+    {
+        if (_capturing || _settingsOpen) return;
+        string text = "";
+        try
+        {
+            if (Clipboard.ContainsText()) text = Clipboard.GetText();
+        }
+        catch (Exception ex)
+        {
+            // 다른 프로그램이 클립보드를 잡고 있으면 읽지 못할 수 있다
+            DebugLog.Error("클립보드 읽기", ex);
+        }
+        text = text.Trim();
+        if (text.Length == 0)
+        {
+            Notify(3000, "SnapTranslate", "복사한 글이 없습니다. 번역할 글을 먼저 복사(Ctrl+C)하세요.", ToolTipIcon.Info);
+            return;
+        }
+        if (text.Length > MaxClipboardChars) text = text[..MaxClipboardChars];
+        DebugLog.Write($"=== 복사한 글 번역 글자수={text.Length}");
+
+        var anchor = new Rectangle(Cursor.Position, new Size(1, 1));
+        if (_config.ReuseWindow && _lastResult is { IsDisposed: false })
+        {
+            _lastResult.LoadText(text, anchor);
+            return;
+        }
+        var result = new ResultForm(_config, anchor, null, OpenSettings);
+        _lastResult = result;
+        result.LoadText(text, anchor);
+    }
+
+    /// <summary>잘라 낸 그림을 결과 창에 넣어 인식·번역을 시작한다. 그림은 결과 창이 가져간다</summary>
+    private void ShowResult(Bitmap crop, Rectangle anchor)
+    {
+        // "같은 창에 계속 표시" 설정이면 열려 있는 결과 창에 새 캡처를 넣는다
+        if (_config.ReuseWindow && _lastResult is { IsDisposed: false })
+        {
+            DebugLog.Write("결과 창 재사용");
+            _lastResult.LoadCapture(crop, anchor);
+            return;
+        }
+
+        var timer = Stopwatch.StartNew();
+        var result = new ResultForm(_config, anchor, crop, OpenSettings);
+        _lastResult = result;
+        result.Show();
+        if (!_config.KeepFocusOnApp) result.Activate();
+        DebugLog.Write($"결과 창 새로 만들어 표시 {timer.ElapsedMilliseconds}ms 맨 앞 창: {DebugLog.Foreground()}");
+        result.Start();
+    }
+
+    /// <summary>고른 영역을 기억해 둔다(다시 실행해도 같은 영역 다시 번역을 쓸 수 있게 설정 파일에 저장)</summary>
+    private void RememberRegion(Rectangle region)
+    {
+        string text = $"{region.X},{region.Y},{region.Width},{region.Height}";
+        if (_config.LastRegion == text) return;
+        _config.LastRegion = text;
+        try
+        {
+            _config.Save();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Error("영역 저장", ex);   // 저장하지 못해도 이번 실행 동안은 기억한다
+        }
+    }
+
+    private static bool TryParseRegion(string text, out Rectangle region)
+    {
+        region = Rectangle.Empty;
+        string[] parts = text.Split(',');
+        if (parts.Length != 4) return false;
+        var values = new int[4];
+        for (int i = 0; i < 4; i++)
+            if (!int.TryParse(parts[i].Trim(), out values[i])) return false;
+        if (values[2] <= 0 || values[3] <= 0) return false;
+        region = new Rectangle(values[0], values[1], values[2], values[3]);
+        return true;
     }
 
     protected override void ExitThreadCore()
@@ -616,6 +869,26 @@ internal static class ShotTest
                 settings.Show();
                 Application.DoEvents();
                 Save(settings, Path.Combine(directory, "settings-no-preview.png"));
+            }
+
+            // 영역 고르기 화면(가짜 화면 그림 위에 안내 문구·크기 표시가 어떻게 보이는지)
+            Rectangle virtualScreen = SystemInformation.VirtualScreen;
+            using (var fake = new Bitmap(virtualScreen.Width, virtualScreen.Height))
+            {
+                using (var g = Graphics.FromImage(fake))
+                {
+                    g.Clear(Color.FromArgb(70, 110, 150));
+                    using var font = new Font(Theme.FontName, 28);
+                    for (int y = 40; y < fake.Height; y += 90)
+                        g.DrawString("The quick brown fox jumps over the lazy dog. 設定を保存しました。", font, Brushes.White, 40, y);
+                }
+                using var overlay = new OverlayForm(fake, virtualScreen, false, Color.FromArgb(0, 174, 255), 2, 43);
+                Rectangle monitor = overlay.MonitorArea;
+                using (var hint = overlay.RenderForTest(Rectangle.Empty, false))
+                    hint.Save(Path.Combine(directory, "overlay-hint.png"));
+                var pick = new Rectangle(monitor.Left + 200, monitor.Top + 210, 520, 70);
+                using (var drag = overlay.RenderForTest(pick, true))
+                    drag.Save(Path.Combine(directory, "overlay-drag.png"));
             }
 
             // 번역 기록 창(예시 기록으로 모양만 확인. 실제 기록 파일은 건드리지 않는다)
@@ -923,8 +1196,15 @@ internal static class SelfTest
                           $"키 노출 없음={!written.Contains("GeminiApiKey")}, 지운 뒤 파일 없음={!DebugLog.Exists}";
             }
 
+            // 읽어 주기: 한국어·영어·일본어 음성으로 소리를 만들 수 있는지(재생은 하지 않는다)
+            string speechLine = "읽기 음성: " + string.Join(", ", new[] { "ko", "en", "ja" }.Select(lang =>
+            {
+                long bytes = Task.Run(() => Speech.SynthesizeLengthAsync("테스트 test", lang)).GetAwaiter().GetResult();
+                return bytes < 0 ? $"{lang}=음성 없음" : $"{lang}={bytes}바이트";
+            }));
+
             File.WriteAllText(outputPath,
-                glossaryLine + "\r\n" + logLine + "\r\n" +
+                glossaryLine + "\r\n" + logLine + "\r\n" + speechLine + "\r\n" +
                 $"버전: {AppInfo.VersionText}\r\n업데이트 확인: {update.Message} (최신 {update.LatestVersion})\r\n" +
                 $"읽을 수 있는 언어: {string.Join(", ", OcrService.InstalledLanguageNames())}\r\n" +
                 $"한글 그림 → 엔진 {koreanOcr.Language}: {koreanOcr.Text}\r\n" +

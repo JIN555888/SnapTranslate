@@ -47,6 +47,7 @@ internal sealed class ResultForm : Form
     private readonly Label _opacityLabel;
     private readonly SlimSlider _opacity;
     private readonly Button _retranslate;
+    private readonly Button _speak;   // 번역문 읽어 주기
     private readonly Button _copy;
 
     private float[] _rowHeights = [32, 40, 44];   // 제목 줄·언어 줄·아래 줄의 원래 높이(배율 적용 뒤 값으로 바뀐다)
@@ -151,19 +152,22 @@ internal sealed class ResultForm : Form
         _opacity.Value = Math.Clamp(config.Opacity, 30, 100);
 
         _retranslate = new Button { Text = "다시 번역", Enabled = preview };
+        _speak = new Button { Text = "읽기" };
         _copy = new Button { Text = "복사", Enabled = preview };
         Theme.StyleButton(_retranslate, false);
+        Theme.StyleButton(_speak, false);
         Theme.StyleButton(_copy, true);
 
-        _bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = Padding.Empty, Padding = new Padding(6, 0, 2, 0) };
+        _bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Margin = Padding.Empty, Padding = new Padding(6, 0, 2, 0) };
         _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 4; i++) _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int i = 0; i < 5; i++) _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _bottom.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _bottom.Controls.Add(_status, 0, 0);
         _bottom.Controls.Add(_opacityLabel, 1, 0);
         _bottom.Controls.Add(_opacity, 2, 0);
-        _bottom.Controls.Add(_retranslate, 3, 0);
-        _bottom.Controls.Add(_copy, 4, 0);
+        _bottom.Controls.Add(_speak, 3, 0);
+        _bottom.Controls.Add(_retranslate, 4, 0);
+        _bottom.Controls.Add(_copy, 5, 0);
 
         // ---- 전체 배치 ----
         _root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
@@ -209,6 +213,7 @@ internal sealed class ResultForm : Form
         _split.SplitterMoved += (_, _) => PlaceEngineLabel();
         _split.SizeChanged += (_, _) => PlaceEngineLabel();
         VisibleChanged += (_, _) => PlaceEngineLabel();
+        VisibleChanged += (_, _) => { if (!Visible && !_preview) Speech.StopFor(this); };   // 닫거나 숨기면 이 창이 읽던 것을 멈춘다
 
         if (preview)
         {
@@ -397,6 +402,7 @@ internal sealed class ResultForm : Form
         _opacity.ValueChanged += (_, _) => Opacity = _opacity.Value / 100.0;
         _opacity.Committed += (_, _) => SaveOpacity();
         _retranslate.Click += async (_, _) => await TranslateAsync(false);
+        _speak.Click += async (_, _) => await SpeakAsync();
         _copy.Click += (_, _) => CopyTranslation();
 
         ContextMenuStrip = BuildMenu(openSettings);
@@ -619,6 +625,10 @@ internal sealed class ResultForm : Form
         _retranslate.ForeColor = Theme.ContrastText(field);
         _retranslate.FlatAppearance.MouseOverBackColor = ControlPaint.Light(field, 0.3f);
         _retranslate.FlatAppearance.MouseDownBackColor = field;
+        _speak.BackColor = field;
+        _speak.ForeColor = Theme.ContrastText(field);
+        _speak.FlatAppearance.MouseOverBackColor = ControlPaint.Light(field, 0.3f);
+        _speak.FlatAppearance.MouseDownBackColor = field;
         _copy.BackColor = accent;
         _copy.ForeColor = Theme.ContrastText(accent);
         _copy.FlatAppearance.MouseOverBackColor = ControlPaint.Light(accent, 0.3f);
@@ -842,13 +852,61 @@ internal sealed class ResultForm : Form
         Start();
     }
 
+    /// <summary>번역문을 번역 언어의 Windows 음성으로 읽는다</summary>
+    private async Task SpeakAsync()
+    {
+        string text = _translated.Text.Trim();
+        if (text.Length == 0 || _preview || _translatedIsNote) return;
+        string language = Theme.SelectedCode(_target);
+        try
+        {
+            if (!await Speech.SpeakAsync(text, language, this))
+                _status.Text = $"{Theme.LangName(language)} 읽기 음성이 없습니다 (Windows 설정 → 시간 및 언어 → 음성)";
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Error("읽어 주기", ex);
+            _status.Text = "읽기 실패: " + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// 화면 그림 없이 글을 바로 번역한다(복사한 글 번역). 새 창이면 띄우고, 열려 있는 창이면 내용을 바꾼다.
+    /// 원문 언어를 바꾸면 다시 인식할 그림이 없으므로 다시 번역만 한다.
+    /// </summary>
+    public void LoadText(string text, Rectangle anchor)
+    {
+        _generation++;   // 진행 중이던 이전 요청 결과는 버린다
+        _crop?.Dispose();
+        _crop = null;
+        _anchor = anchor;
+
+        _autoCloseArmed = false;
+        _suppressEvents = true;
+        Theme.SelectLang(_source, _config.SourceLang);
+        Theme.SelectLang(_target, _config.TargetLang);
+        _suppressEvents = false;
+        SetText(_original, text);
+        _retranslate.Enabled = true;
+
+        if (_config.PositionMode != "Custom") Location = Place();
+        if (!Visible) Show();
+        if (!_keepFocus) Activate();
+        _ = TranslateAsync(true);
+    }
+
     /// <summary>
     /// 고른 원문 언어로 글자를 인식한 뒤 번역한다.
     /// initial 이면 설정의 "원문이 번역 언어일 때" 규칙을 적용한다.
     /// </summary>
     private async Task RecognizeAndTranslateAsync(bool initial)
     {
-        if (_crop == null) return;
+        if (_crop == null)
+        {
+            // 복사한 글을 번역하는 창은 다시 인식할 그림이 없으므로 원문 칸의 글을 다시 번역한다
+            if (!_preview) await TranslateAsync(initial);
+            return;
+        }
         int generation = ++_generation;
         string source = Theme.SelectedCode(_source);
         string note = "";
@@ -871,9 +929,11 @@ internal sealed class ResultForm : Form
                 _status.Text = "글자 인식 중…";
                 ShowBusy("화면에서 글자 읽는 중");
                 var ocrTimer = System.Diagnostics.Stopwatch.StartNew();
+                // 기다리는 사이에 새 캡처·복사한 글이 들어오면 _crop 이 바뀌므로 크기는 미리 잡아 둔다
+                Size cropSize = _crop.Size;
                 var ocr = await OcrService.RecognizeAsync(_crop, languages ?? []);
-                DebugLog.Write($"글자 인식 {_crop.Width}x{_crop.Height} {ocrTimer.ElapsedMilliseconds}ms 글자수={ocr.Text.Length} 엔진={ocr.Language}");
                 if (IsDisposed || generation != _generation) return;
+                DebugLog.Write($"글자 인식 {cropSize.Width}x{cropSize.Height} {ocrTimer.ElapsedMilliseconds}ms 글자수={ocr.Text.Length} 엔진={ocr.Language}");
                 SetText(_original, ocr.Text);
             }
             _retranslate.Enabled = true;
@@ -888,7 +948,8 @@ internal sealed class ResultForm : Form
         }
         catch (Exception ex)
         {
-            if (!IsDisposed)
+            // 그 사이 새 요청이 시작됐으면 그 결과를 덮어쓰지 않는다
+            if (!IsDisposed && generation == _generation)
             {
                 DebugLog.Error("글자 인식", ex);
                 _status.Text = "인식 실패: " + ex.Message;

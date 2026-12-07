@@ -34,6 +34,8 @@ internal sealed class SettingsForm : Form
     private bool _loading;                // 컨트롤에 값을 채우는 동안 변경 이벤트를 무시한다
 
     private readonly TextBox _hotkey;
+    private readonly TextBox _repeatHotkey;   // 같은 영역 다시 번역
+    private readonly TextBox _clipboardHotkey; // 복사한 글 번역
     private readonly ComboBox _source;
     private readonly ComboBox _target;
     private readonly ComboBox _altTarget;
@@ -138,17 +140,11 @@ internal sealed class SettingsForm : Form
         MinimumSize = new Size(600, 400);
 
         // ---- 동작 ----
-        _hotkey = new TextBox
-        {
-            ReadOnly = true,
-            BackColor = Theme.Field,
-            ForeColor = Theme.Text,
-            BorderStyle = BorderStyle.FixedSingle,
-            Width = 220,
-            TextAlign = HorizontalAlignment.Center,
-            ShortcutsEnabled = false,
-        };
-        _hotkey.KeyDown += OnHotkeyKeyDown;
+        _hotkey = CreateHotkeyBox();
+        _repeatHotkey = CreateHotkeyBox();
+        _repeatHotkey.PlaceholderText = "사용 안 함";
+        _clipboardHotkey = CreateHotkeyBox();
+        _clipboardHotkey.PlaceholderText = "사용 안 함";
 
         _source = Theme.CreateLangCombo(true, "auto");
         _target = Theme.CreateLangCombo(false, "ko");
@@ -239,6 +235,11 @@ internal sealed class SettingsForm : Form
         TableLayoutPanel grid = NewPage("동작", "단축키, 언어, 창이 뜨는 자리, 자동 닫힘");
         AddRow(grid, "단축키", _hotkey);
         AddHint(grid, "칸을 누른 뒤 원하는 키 조합을 누르세요");
+        AddRow(grid, "같은 영역 다시 번역", _repeatHotkey);
+        AddHint(grid, "지난번 고른 영역을 바로 다시 번역 (게임 자막 등)");
+        AddRow(grid, "복사한 글 번역", _clipboardHotkey);
+        AddHint(grid, "Ctrl+C 로 복사해 둔 글을 번역");
+        AddHint(grid, "빈 칸은 사용 안 함. 칸에서 Delete 를 누르면 비웁니다");
         AddSeparator(grid);
         AddRow(grid, "원문 언어", _source);
         AddHint(grid, "번역할 화면의 언어. 보통 \"자동 감지\"로 두세요");
@@ -617,6 +618,8 @@ internal sealed class SettingsForm : Form
         try
         {
             _hotkey.Text = c.Hotkey;
+            _repeatHotkey.Text = c.RepeatHotkey;
+            _clipboardHotkey.Text = c.ClipboardHotkey;
             Theme.SelectLang(_source, c.SourceLang);
             Theme.SelectLang(_target, c.TargetLang);
             Theme.SelectLang(_altTarget, c.AltTargetLang);
@@ -684,6 +687,8 @@ internal sealed class SettingsForm : Form
     /// <summary>컨트롤 값을 설정 객체에 옮긴다(단축키 제외 — 단축키는 저장할 때 등록 확인 뒤 넣는다)</summary>
     private void ReadControls(AppConfig c)
     {
+        c.RepeatHotkey = _repeatHotkey.Text.Trim();
+        c.ClipboardHotkey = _clipboardHotkey.Text.Trim();
         c.SourceLang = Theme.SelectedCode(_source);
         c.TargetLang = Theme.SelectedCode(_target);
         c.AltTargetLang = Theme.SelectedCode(_altTarget);
@@ -1022,12 +1027,37 @@ internal sealed class SettingsForm : Form
 
     // ---- 단축키 입력 / 저장 ----
 
+    /// <summary>키 조합을 눌러 넣는 칸</summary>
+    private TextBox CreateHotkeyBox()
+    {
+        var box = new TextBox
+        {
+            ReadOnly = true,
+            BackColor = Theme.Field,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle,
+            Width = 220,
+            TextAlign = HorizontalAlignment.Center,
+            ShortcutsEnabled = false,
+        };
+        box.KeyDown += OnHotkeyKeyDown;
+        return box;
+    }
+
     /// <summary>누른 키 조합을 "Ctrl+Alt+T" 형식 문자열로 바꿔 칸에 넣는다</summary>
     private void OnHotkeyKeyDown(object? sender, KeyEventArgs e)
     {
         e.SuppressKeyPress = true;
         e.Handled = true;
+        if (sender is not TextBox box) return;
         Keys key = e.KeyCode;
+        // 캡처 단축키 말고는 Delete·Backspace 로 비울 수 있다(쓰지 않음)
+        if (box != _hotkey && key is Keys.Delete or Keys.Back && e.Modifiers == Keys.None)
+        {
+            box.Text = "";
+            _message.Text = "";
+            return;
+        }
         // 보조키만 누른 상태는 아직 조합이 끝나지 않은 것
         if (key is Keys.ControlKey or Keys.ShiftKey or Keys.Menu or Keys.LWin or Keys.RWin or Keys.None) return;
 
@@ -1046,13 +1076,27 @@ internal sealed class SettingsForm : Form
 
         string name = key is >= Keys.D0 and <= Keys.D9 ? ((int)(key - Keys.D0)).ToString() : key.ToString();
         parts.Add(name);
-        _hotkey.Text = string.Join("+", parts);
+        box.Text = string.Join("+", parts);
         _message.Text = "";
     }
 
     private void Save()
     {
         string hotkey = _hotkey.Text.Trim();
+        // 세 단축키 중 같은 조합이 있으면 하나만 동작하므로 막는다
+        // "Win+Shift+Q" 와 "Shift+Win+Q" 처럼 순서만 다른 같은 조합도 같게 본다
+        var used = new List<string> { HotkeyWindow.Canonical(hotkey) };
+        foreach (string extra in new[] { _repeatHotkey.Text.Trim(), _clipboardHotkey.Text.Trim() })
+        {
+            if (extra.Length == 0) continue;
+            string canonical = HotkeyWindow.Canonical(extra);
+            if (used.Contains(canonical, StringComparer.OrdinalIgnoreCase))
+            {
+                _message.Text = $"{extra} 를 두 곳에 지정했습니다. 단축키는 서로 달라야 합니다.";
+                return;
+            }
+            used.Add(canonical);
+        }
         // 실제로 등록되는지 먼저 확인한다(다른 프로그램이 쓰는 조합이면 실패)
         if (!_tryRegisterHotkey(hotkey))
         {
