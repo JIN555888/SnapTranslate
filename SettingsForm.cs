@@ -28,6 +28,20 @@ internal sealed class SettingsForm : Form
         new("Custom", "직접 지정"),
     ];
 
+    // 글자 인식 엔진과 여러 언어 읽는 법(코드, 보이는 이름)
+    private static readonly LangItem[] OcrEngines =
+    [
+        new(OcrService.EngineWindows, "Windows 내장 (기본)"),
+        new(OcrService.EnginePaddle, "PaddleOCR (더 정확)"),
+        new(OcrService.EngineGemini, "Gemini (AI, 그림 전송)"),
+    ];
+    private static readonly LangItem[] OcrModes =
+    [
+        new(OcrService.ModeBest, "가장 잘 읽힌 언어 하나"),
+        new(OcrService.ModePriority, "우선순위대로"),
+        new(OcrService.ModeAll, "모두 추출 (줄마다)"),
+    ];
+
     private readonly AppConfig _config;   // 저장 대상(실제 설정)
     private readonly AppConfig _draft;    // 미리보기에 쓰는 사본. 저장을 누르기 전까지 실제 설정은 바뀌지 않는다
     private readonly Func<string, bool> _tryRegisterHotkey;
@@ -56,6 +70,12 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _debugLog;      // 진단 기록 남기기
     private readonly Label _logStatus;        // 진단 기록 파일 상태
     private readonly Label _ocrInstalled;   // "읽을 수 있는 언어" 표시
+    private readonly ComboBox _ocrEngine;    // 글자 인식 엔진
+    private readonly ComboBox _ocrMode;      // 여러 언어 읽는 법
+    private readonly CheckedListBox _ocrLanguages;   // 읽을 언어와 우선순위(위가 높음)
+    private readonly Label _paddleStatus;    // PaddleOCR 모델 설치 상태·내려받기 진행
+    private readonly Button _paddleDownload;
+    private CancellationTokenSource? _paddleCancel;   // 창을 닫으면 내려받기를 멈춘다
     private readonly ComboBox[] _engines;    // 번역기 우선순위(1·2·3순위)
     private readonly TextBox _geminiKey;     // Gemini API 키(가려서 표시)
     private readonly CheckBox _checkUpdate;
@@ -170,6 +190,29 @@ internal sealed class SettingsForm : Form
         _debugLog = CreateCheck("진단 기록 남기기 (문제 신고용)");
         _logStatus = new Label { AutoSize = true, ForeColor = Theme.SubText, Margin = new Padding(3, 4, 3, 4) };
 
+        // ---- 글자 인식 ----
+        _ocrEngine = CreateCombo();
+        _ocrEngine.Items.AddRange(OcrEngines);
+        _ocrMode = CreateCombo();
+        _ocrMode.Items.AddRange(OcrModes);
+        _ocrLanguages = new CheckedListBox
+        {
+            BackColor = Theme.Field,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle,
+            // 순서를 바꾸려고 항목을 고를 때 체크가 뒤집히지 않게, 고른 항목을 다시 눌러야 체크가 바뀐다
+            CheckOnClick = false,
+            IntegralHeight = false,
+            Size = new Size(220, 250),
+            Margin = new Padding(3, 4, 6, 4),
+        };
+        _paddleStatus = new Label { AutoSize = true, ForeColor = Theme.SubText, Margin = new Padding(3, 8, 3, 4) };
+        _paddleDownload = new Button { Text = "모델 내려받기" };
+        Theme.StyleButton(_paddleDownload, false);
+        _paddleDownload.Margin = new Padding(3, 4, 6, 4);
+        _paddleDownload.Click += async (_, _) => await DownloadPaddleModelsAsync();
+        FormClosed += (_, _) => _paddleCancel?.Cancel();
+
         // ---- 번역기 ----
         _engines = new ComboBox[Engines.Length];
         for (int i = 0; i < _engines.Length; i++)
@@ -243,16 +286,7 @@ internal sealed class SettingsForm : Form
         AddSeparator(grid);
         AddRow(grid, "원문 언어", _source);
         AddHint(grid, "번역할 화면의 언어. 보통 \"자동 감지\"로 두세요");
-        _ocrInstalled = InfoLabel(string.Join(", ", OcrService.InstalledLanguageNames()));
-        _ocrInstalled.MaximumSize = new Size(255, 0);   // 언어가 많으면 잘리지 않게 여러 줄로 넘긴다
-        var installOcr = new Button { Text = "언어 추가 설치…" };
-        Theme.StyleButton(installOcr, false);
-        installOcr.Margin = new Padding(3, 4, 0, 4);
-        installOcr.Click += (_, _) => ShowOcrInstallMenu(installOcr);
-        AddRow(grid, "읽을 수 있는 언어", _ocrInstalled);
-        AddRow(grid, "", installOcr);
-        AddHint(grid, "중국어·일본어·러시아어 등은 설치해야 읽습니다");
-        AddHint(grid, "필리핀어·베트남어 등은 영어 인식으로 읽습니다");
+        AddHint(grid, "글자를 읽는 엔진·언어는 \"글자 인식\" 에서 정합니다");
         AddRow(grid, "번역 언어", _target);
         AddRow(grid, "원문이 번역 언어일 때", _altTarget);
         AddSeparator(grid);
@@ -278,6 +312,51 @@ internal sealed class SettingsForm : Form
         AddHint(grid, "단축키 등록 실패 같은 경고는 꺼도 표시됩니다");
         AddRow(grid, "시작", _autostart);
         AddHint(grid, "프로그램 폴더를 옮기면 다시 체크해야 합니다");
+
+        grid = NewPage("글자 인식", "화면 글자를 읽는 엔진과 언어");
+        AddRow(grid, "인식 엔진", _ocrEngine);
+        AddHint(grid, "Windows 내장: 설치 없이 바로 사용. PC 안에서 처리");
+        AddHint(grid, "PaddleOCR: 중국어·일본어·러시아어·알파벳을 더 정확히 읽음");
+        AddHint(grid, "  PC 안에서 처리. 한국어는 Windows 내장으로 읽음");
+        AddHint(grid, "Gemini: AI 가 읽음. 번역기의 Gemini API 키를 씀");
+        AddHint(grid, "  캡처한 화면 그림이 Google 서버로 전송됩니다");
+        AddHint(grid, "고른 엔진을 못 쓰면 Windows 내장으로 대신 읽음");
+        AddRow(grid, "PaddleOCR 모델", Row(_paddleDownload, _paddleStatus));
+        AddHint(grid, $"처음 한 번 내려받음({OcrModels.ApproximateSize}, modelscope.cn)");
+        AddHint(grid, "프로그램 폴더의 ocr-models 에 저장됩니다");
+        AddSeparator(grid);
+        AddRow(grid, "여러 언어", _ocrMode);
+        AddHint(grid, "가장 잘 읽힌 언어 하나: 언어마다 읽어 보고 가장 맞는 결과");
+        AddHint(grid, "우선순위대로: 위 언어부터 읽고, 맞으면 바로 씀");
+        AddHint(grid, "모두 추출: 언어가 섞인 화면을 줄마다 맞는 언어로");
+        var moveUp = new Button { Text = "▲ 위로" };
+        var moveDown = new Button { Text = "▼ 아래로" };
+        foreach (var button in new[] { moveUp, moveDown })
+        {
+            Theme.StyleButton(button, false);
+            button.Margin = new Padding(0, 4, 0, 4);
+            button.Width = 90;
+        }
+        moveUp.Click += (_, _) => MoveOcrLanguage(-1);
+        moveDown.Click += (_, _) => MoveOcrLanguage(1);
+        var moveButtons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+        moveButtons.Controls.AddRange([moveUp, moveDown]);
+        AddRow(grid, "읽을 언어", Row(_ocrLanguages, moveButtons));
+        AddHint(grid, "체크한 언어만 읽음. 위에 있을수록 우선순위가 높음");
+        AddHint(grid, "항목을 고른 뒤 한 번 더 누르면 체크가 바뀝니다");
+        AddHint(grid, "하나도 체크하지 않으면 읽을 수 있는 모든 언어로");
+        AddHint(grid, "결과 창에서 원문 언어를 고르면 그 언어로만 읽음");
+        AddSeparator(grid);
+        _ocrInstalled = InfoLabel(string.Join(", ", OcrService.InstalledLanguageNames()));
+        _ocrInstalled.MaximumSize = new Size(255, 0);   // 언어가 많으면 잘리지 않게 여러 줄로 넘긴다
+        var installOcr = new Button { Text = "언어 추가 설치…" };
+        Theme.StyleButton(installOcr, false);
+        installOcr.Margin = new Padding(3, 4, 0, 4);
+        installOcr.Click += (_, _) => ShowOcrInstallMenu(installOcr);
+        AddRow(grid, "Windows 인식 언어", _ocrInstalled);
+        AddRow(grid, "", installOcr);
+        AddHint(grid, "Windows 내장은 중국어·일본어 등을 설치해야 읽음");
+        AddHint(grid, "필리핀어·베트남어 등은 영어 인식으로 읽습니다");
 
         grid = NewPage("번역기", "번역에 쓸 서비스와 우선순위");
         for (int i = 0; i < _engines.Length; i++) AddRow(grid, $"{i + 1}순위", _engines[i]);
@@ -373,9 +452,13 @@ internal sealed class SettingsForm : Form
         AddRow(grid, "버전", InfoLabel(AppInfo.VersionText));
         AddRow(grid, "저작권", InfoLabel(AppInfo.Copyright));
         AddRow(grid, "라이선스", InfoLabel(AppInfo.License));
-        AddRow(grid, "글자 인식", InfoLabel("Windows 내장 OCR (PC 안에서 처리)"));
+        AddRow(grid, "글자 인식", InfoLabel("Windows 내장 OCR · PaddleOCR (PC 안에서 처리)"));
+        AddRow(grid, "", InfoLabel("Gemini (고르면 화면 그림이 전송됨)"));
         AddRow(grid, "번역", InfoLabel("Google 번역 · MyMemory · Gemini (글자가 전송됨)"));
         AddRow(grid, "오픈소스", InfoLabel(".NET 9, Windows Forms, C#/WinRT (MIT)"));
+        AddRow(grid, "", InfoLabel("ONNX Runtime, SkiaSharp (MIT)"));
+        AddRow(grid, "", InfoLabel("RapidOcrNet, PaddleOCR 모델 (Apache-2.0)"));
+        AddRow(grid, "", InfoLabel("Clipper2 (BSL-1.0)"));
         AddSeparator(grid);
         // 주소를 글자로 보이지 않고 단추로 연다
         var links = new List<Control> { LinkButton("제작자 블로그", AppInfo.BlogUrl, true) };
@@ -621,6 +704,15 @@ internal sealed class SettingsForm : Form
             _repeatHotkey.Text = c.RepeatHotkey;
             _clipboardHotkey.Text = c.ClipboardHotkey;
             Theme.SelectLang(_source, c.SourceLang);
+            _ocrEngine.SelectedItem = OcrEngines.FirstOrDefault(e => e.Code == c.OcrEngine) ?? OcrEngines[0];
+            _ocrMode.SelectedItem = OcrModes.FirstOrDefault(m => m.Code == c.OcrMode) ?? OcrModes[0];
+            // 체크한 언어를 우선순위 순서로 위에, 나머지는 기본 순서로 아래에 둔다
+            _ocrLanguages.Items.Clear();
+            foreach (string code in c.OcrLanguages)
+                if (Theme.Languages.FirstOrDefault(l => l.Code == code) is { } chosen) _ocrLanguages.Items.Add(chosen, true);
+            foreach (var language in Theme.Languages.Where(l => !c.OcrLanguages.Contains(l.Code)))
+                _ocrLanguages.Items.Add(language, false);
+            UpdatePaddleStatus();
             Theme.SelectLang(_target, c.TargetLang);
             Theme.SelectLang(_altTarget, c.AltTargetLang);
             _position.SelectedItem = PositionModes.FirstOrDefault(p => p.Code.Equals(c.PositionMode, StringComparison.OrdinalIgnoreCase)) ?? PositionModes[0];
@@ -690,6 +782,9 @@ internal sealed class SettingsForm : Form
         c.RepeatHotkey = _repeatHotkey.Text.Trim();
         c.ClipboardHotkey = _clipboardHotkey.Text.Trim();
         c.SourceLang = Theme.SelectedCode(_source);
+        c.OcrEngine = (_ocrEngine.SelectedItem as LangItem)?.Code ?? OcrService.EngineWindows;
+        c.OcrMode = (_ocrMode.SelectedItem as LangItem)?.Code ?? OcrService.ModeBest;
+        c.OcrLanguages = _ocrLanguages.CheckedItems.OfType<LangItem>().Select(l => l.Code).ToList();
         c.TargetLang = Theme.SelectedCode(_target);
         c.AltTargetLang = Theme.SelectedCode(_altTarget);
         c.PositionMode = (_position.SelectedItem as LangItem)?.Code ?? "Selection";
@@ -754,6 +849,59 @@ internal sealed class SettingsForm : Form
             check.CheckedChanged += (_, _) => OnChanged();
         foreach (var color in new[] { _originalColor, _translatedColor, _backgroundColor, _cardColor, _accentColor, _labelColor, _fieldColor, _badgeColor, _handleColor })
             color.BackColorChanged += (_, _) => OnChanged();
+    }
+
+    /// <summary>읽을 언어 목록에서 고른 언어를 위(-1)·아래(+1)로 옮긴다(체크 상태는 그대로)</summary>
+    private void MoveOcrLanguage(int step)
+    {
+        int index = _ocrLanguages.SelectedIndex;
+        int target = index + step;
+        if (index < 0 || target < 0 || target >= _ocrLanguages.Items.Count) return;
+        object item = _ocrLanguages.Items[index];
+        bool isChecked = _ocrLanguages.GetItemChecked(index);
+        _ocrLanguages.Items.RemoveAt(index);
+        _ocrLanguages.Items.Insert(target, item);
+        _ocrLanguages.SetItemChecked(target, isChecked);
+        _ocrLanguages.SelectedIndex = target;
+    }
+
+    /// <summary>PaddleOCR 모델이 있는지 보여 준다(내려받는 중이면 그대로 둔다)</summary>
+    private void UpdatePaddleStatus()
+    {
+        if (_paddleCancel != null) return;
+        bool installed = OcrModels.IsInstalled;
+        _paddleDownload.Visible = !installed;
+        _paddleStatus.Text = installed ? "설치됨" : $"없음 ({OcrModels.ApproximateSize})";
+    }
+
+    /// <summary>PaddleOCR 모델을 내려받는다. 창을 닫으면 멈춘다</summary>
+    private async Task DownloadPaddleModelsAsync()
+    {
+        if (_paddleCancel != null) return;
+        _paddleCancel = new CancellationTokenSource();
+        _paddleDownload.Enabled = false;
+        var progress = new Progress<string>(text => { if (!IsDisposed) _paddleStatus.Text = text; });
+        try
+        {
+            await OcrModels.DownloadAsync(progress, _paddleCancel.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;   // 창을 닫아서 멈춘 것
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Error("PaddleOCR 모델 내려받기", ex);
+            if (!IsDisposed) _paddleStatus.Text = "내려받기 실패: " + ex.Message;
+            return;
+        }
+        finally
+        {
+            _paddleCancel.Dispose();
+            _paddleCancel = null;
+            if (!IsDisposed) _paddleDownload.Enabled = true;
+        }
+        if (!IsDisposed) UpdatePaddleStatus();
     }
 
     /// <summary>아직 설치되지 않은 OCR 언어를 메뉴로 보여 주고, 고르면 설치를 시작한다</summary>

@@ -24,6 +24,10 @@ internal static class Program
         if (args.Length >= 3 && args[0] == "--ocr-probe")
             return SelfTest.RunOcrProbe(args[1], args[2]);
 
+        // PaddleOCR 모델을 내려받고(없을 때만) 여러 언어 인식 방식을 점검하는 모드
+        if (args.Length >= 2 && args[0] == "--ocr-test")
+            return SelfTest.RunOcrModes(args[1]);
+
         // 업데이트를 설치하지만 다시 시작하지는 않는 점검 모드(설치 과정 확인용)
         if (args.Length >= 2 && args[0] == "--update-test")
             return SelfTest.RunUpdate(args[1]);
@@ -127,6 +131,15 @@ internal sealed class AppConfig
 
     /// <summary>원문 언어 기본값. auto 면 자동 감지</summary>
     public string SourceLang { get; set; } = "auto";
+
+    /// <summary>글자 인식 엔진: windows(Windows 내장), paddle(PaddleOCR, 모델 내려받기), gemini(그림을 Gemini 로 보냄)</summary>
+    public string OcrEngine { get; set; } = OcrService.EngineWindows;
+
+    /// <summary>여러 언어 읽는 법: best(가장 잘 읽힌 언어 하나), priority(우선순위대로), all(줄마다 가장 잘 읽힌 언어로 모두)</summary>
+    public string OcrMode { get; set; } = OcrService.ModeBest;
+
+    /// <summary>원문 언어가 자동 감지일 때 읽을 언어(앞이 우선순위가 높다). 비어 있으면 읽을 수 있는 모든 언어</summary>
+    public List<string> OcrLanguages { get; set; } = [];
 
     /// <summary>결과 창 불투명도(30~100, 100 이 완전 불투명)</summary>
     public int Opacity { get; set; } = 95;
@@ -250,6 +263,9 @@ internal sealed class AppConfig
         TranslateOrder = Translator.NormalizeSlots(TranslateOrder);
         Glossary = (Glossary ?? []).Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
         GeminiApiKey = (GeminiApiKey ?? "").Trim();
+        if (!OcrService.Engines.Contains(OcrEngine)) OcrEngine = OcrService.EngineWindows;
+        if (!OcrService.Modes.Contains(OcrMode)) OcrMode = OcrService.ModeBest;
+        OcrLanguages = (OcrLanguages ?? []).Where(code => Theme.Languages.Any(l => l.Code == code)).Distinct().ToList();
         if (string.IsNullOrWhiteSpace(GeminiModel)) GeminiModel = Translator.DefaultGeminiModel;
         AutoCloseSeconds = Math.Clamp(AutoCloseSeconds, 0, 600);
         OriginalFontSize = Math.Clamp(OriginalFontSize, 6, 40);
@@ -1096,6 +1112,79 @@ internal static class SelfTest
                 Task.Run(() => UpdateService.InstallAsync(update, null)).GetAwaiter().GetResult();
                 log.Add("설치 완료");
             }
+            File.WriteAllLines(outputPath, log);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            log.Add("실패: " + ex);
+            File.WriteAllLines(outputPath, log);
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// 글자 인식 엔진·여러 언어 방식 점검. 한 그림에 여러 언어 줄을 그려 각 방식이 무엇을 읽는지 적는다.
+    /// PaddleOCR 모델이 없으면 먼저 내려받는다.
+    /// </summary>
+    public static int RunOcrModes(string outputPath)
+    {
+        var log = new List<string>();
+        try
+        {
+            var timer = Stopwatch.StartNew();
+            bool had = OcrModels.IsInstalled;
+            if (!had)
+                Task.Run(() => OcrModels.DownloadAsync(null, CancellationToken.None)).GetAwaiter().GetResult();
+            log.Add($"PaddleOCR 모델: {(had ? "이미 있음" : $"내려받음 {timer.ElapsedMilliseconds}ms")}, 설치됨={OcrModels.IsInstalled}");
+
+            var lines = new (string Font, string Text)[]
+            {
+                ("Yu Gothic UI", "設定を保存しました。ゲームを続けますか？"),
+                ("Segoe UI", "Получен предмет: зелье маны"),
+                ("Malgun Gothic", "아이템을 획득했습니다"),
+                ("Segoe UI", "Press any key to continue"),
+            };
+            using var mixed = new Bitmap(760, 40 + lines.Length * 44);
+            using (var g = Graphics.FromImage(mixed))
+            {
+                g.Clear(Color.FromArgb(24, 28, 40));
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    using var font = new Font(lines[i].Font, 15);
+                    g.DrawString(lines[i].Text, font, Brushes.White, 16, 16 + i * 44);
+                }
+            }
+            using var english = new Bitmap(760, 70);
+            using (var g = Graphics.FromImage(english))
+            using (var font = new Font("Segoe UI", 15))
+            {
+                g.Clear(Color.White);
+                g.DrawString("Settings saved. Continue the game?", font, Brushes.Black, 16, 16);
+            }
+
+            void Try(string name, Bitmap image, string[] languages, string engine, string mode)
+            {
+                var sw = Stopwatch.StartNew();
+                var settings = OcrSettings.Default with { Engine = engine, Mode = mode };
+                OcrOutput output = Task.Run(() => OcrService.RecognizeAsync(image, languages, settings)).GetAwaiter().GetResult();
+                log.Add($"== {name} [{engine}/{mode}/{string.Join(",", languages)}] {sw.ElapsedMilliseconds}ms 엔진={output.Language}{(output.Note.Length > 0 ? " 알림=" + output.Note : "")}");
+                log.Add("   " + output.Text.Replace("\r\n", " / "));
+            }
+
+            Try("섞인 화면", mixed, [], OcrService.EngineWindows, OcrService.ModeBest);
+            Try("섞인 화면", mixed, [], OcrService.EngineWindows, OcrService.ModeAll);
+            Try("섞인 화면", mixed, [], OcrService.EnginePaddle, OcrService.ModeBest);
+            Try("섞인 화면", mixed, [], OcrService.EnginePaddle, OcrService.ModeAll);
+            Try("섞인 화면", mixed, [], OcrService.EnginePaddle, OcrService.ModeAll);   // 두 번째는 모델을 다시 읽지 않아 빠른지
+            Thread.Sleep(3000);   // 쉬었다가 읽어도 느려지지 않는지(절전 코어로 밀려나지 않는지)
+            Try("쉰 뒤 섞인 화면", mixed, [], OcrService.EnginePaddle, OcrService.ModeAll);
+            Try("섞인 화면", mixed, ["ja", "ru", "ko"], OcrService.EnginePaddle, OcrService.ModePriority);
+            Try("섞인 화면", mixed, ["ko", "ja"], OcrService.EnginePaddle, OcrService.ModePriority);
+            Try("영어", english, ["ja", "en"], OcrService.EngineWindows, OcrService.ModePriority);
+            Try("영어", english, ["ja", "en"], OcrService.EnginePaddle, OcrService.ModePriority);
+            Try("영어", english, ["ko"], OcrService.EnginePaddle, OcrService.ModeBest);
+            Try("키 없는 Gemini", english, [], OcrService.EngineGemini, OcrService.ModeBest);
             File.WriteAllLines(outputPath, log);
             return 0;
         }
